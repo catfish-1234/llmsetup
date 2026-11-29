@@ -20,7 +20,7 @@ from llmsetup.types import ModelSpec, RuntimeConfig
 from llmsetup.util import http
 from llmsetup.util.fs import app_dir, ensure_dir
 from llmsetup.util.log import Console
-from llmsetup.util.proc import first_line, run, spawn, which
+from llmsetup.util.proc import run, spawn, version_line, which
 
 DEFAULT_PORT = 8000
 
@@ -59,7 +59,7 @@ class VllmRuntime(Runtime):
 
     def version(self) -> Optional[str]:
         result = run(["vllm", "--version"], timeout=30)
-        return first_line(result.output) if result.ok else None
+        return version_line(result.output) if result.ok else None
 
     def supports(self, spec: ModelSpec) -> bool:
         return bool(spec.hf_repo)
