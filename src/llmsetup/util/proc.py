@@ -8,6 +8,7 @@ so "the command failed" is normal control flow here, not an error.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -121,12 +122,33 @@ def spawn(
                              hint=f"Rerun: {format_command(cmd)}") from None
 
 
-def first_line(text: str) -> str:
-    for line in text.splitlines():
-        line = line.strip()
-        if line:
-            return line
-    return ""
+_TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# "version: 4743 (d07c6213)", "client version is 0.32.1", "version 1.2"
+_NAMED_VERSION = re.compile(r"\bversion\b[\s:=]*(?:is\s+)?v?\d", re.IGNORECASE)
+_DOTTED_NUMBER = re.compile(r"\d+\.\d+")
+
+
+def version_line(text: str) -> str:
+    """The line of an engine's version output that names its version.
+
+    The version is often not the first line: a CUDA build of llama.cpp lists
+    its GPUs first ("compute capability 8.6"), `ollama --version` warns that no
+    server is running before "client version is 0.32.1", and `lms version`
+    draws a coloured banner and gives only a commit. Prefer a line where the
+    word "version" is followed by a number, then a bare dotted number (vLLM
+    prints just "0.6.3"), then a commit, then the first line.
+    """
+    lines = [_TERMINAL_ESCAPE.sub("", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+
+    def find(test) -> Optional[str]:
+        return next((line for line in lines if test(line)), None)
+
+    line = (find(_NAMED_VERSION.search)
+            or find(_DOTTED_NUMBER.search)
+            or find(lambda row: "commit" in row.lower())
+            or (lines[0] if lines else ""))
+    return re.sub(r"^(?:warning|info)\s*:\s*", "", line, flags=re.IGNORECASE)
 
 
 def _decode(value) -> str:

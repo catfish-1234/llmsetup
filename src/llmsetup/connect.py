@@ -14,6 +14,7 @@ Tools configured only through their own UI (Open WebUI, Cursor) get the exact st
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import platform
@@ -361,6 +362,35 @@ def codex_steps(target: Target) -> Dict[str, str]:
     }
 
 
+#: Coding agents that live in a VS Code panel and keep their provider settings in VS Code's own
+#: storage rather than a file, all reaching a local server through an "OpenAI Compatible" provider.
+#: Roo Code and Kilo Code are forks of Cline and share its settings screen.
+VSCODE_AGENTS = {"cline": "Cline", "roo_code": "Roo Code", "kilo_code": "Kilo Code"}
+
+#: Their system prompt and tool descriptions take thousands of tokens on every request.
+VSCODE_AGENT_MIN_CONTEXT = 32768
+
+
+def vscode_agent_steps(harness_id: str, target: Target) -> Dict[str, str]:
+    name = VSCODE_AGENTS[harness_id]
+    context = target.config.context_tokens
+    note = ""
+    if context < VSCODE_AGENT_MIN_CONTEXT:
+        note = (f"\nThe verified context is {context:,} tokens. {name} sends a long system prompt and its "
+                f"tool descriptions with every request, which leaves little of that for your code; rerun "
+                f"setup with --set context_tokens={VSCODE_AGENT_MIN_CONTEXT * 2} if it fits.\n")
+    return {
+        "name": name,
+        "path": f"{name}'s settings (the gear in its VS Code panel), under API Provider",
+        "format": "text",
+        "content": (f"API Provider:    OpenAI Compatible\n"
+                    f"Base URL:        {target.base}\n"
+                    f"API Key:         {target.api_key or DUMMY_KEY}\n"
+                    f"Model ID:        {target.model}\n"
+                    f"Context window:  {context} (in the model's configuration below those)\n{note}"),
+    }
+
+
 # --------------------------------------------------------------------------- #
 # taking llmsetup's entries back out: `llmsetup disconnect`
 # --------------------------------------------------------------------------- #
@@ -473,10 +503,11 @@ STEPS: Dict[str, Callable[[Target], Dict[str, str]]] = {
     "claude_code": claude_code_steps,
     "codex": codex_steps,
     "crush": crush_steps,
+    **{agent: functools.partial(vscode_agent_steps, agent) for agent in VSCODE_AGENTS},
 }
 
 #: Configured in the tool's own interface, or through a file connect does not edit: it prints the steps.
-INSTRUCTIONS_ONLY = {"open_webui", "cursor", "custom_openai", "codex", "crush"}
+INSTRUCTIONS_ONLY = {"open_webui", "cursor", "custom_openai", "codex", "crush", *VSCODE_AGENTS}
 
 
 # --------------------------------------------------------------------------- #

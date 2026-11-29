@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `llmsetup connect cline`, `connect roo-code` and `connect kilo-code` print what to enter on
+  those agents' settings screens: the OpenAI Compatible provider, base URL, key, model ID and
+  context window. They keep their provider in VS Code's own storage rather than a file, so there
+  is nothing to write. Like `connect claude-code`, it warns when the verified context is under
+  32K tokens, since their system prompt and tool descriptions go with every request.
+
+### Fixed
+
+- Output piped or redirected on Windows (`llmsetup report > report.txt`, a CI log) showed
+  `✓` where a check mark belongs, because that code page has none and Python writes an
+  escape instead. Such output now uses `+`, `x` and `->` for the symbols it cannot show, and
+  keeps every character it can.
+- `llmsetup runtimes` showed a line of LM Studio's ASCII-art banner, colour codes included, as
+  its version, and Ollama's "could not connect to a running Ollama instance" warning as its
+  version when the server was not running. It now picks the line that names the version
+  (`client version is 0.32.1`, `CLI commit: 71bd99c`), and skips the GPU list a CUDA build of
+  llama.cpp prints before its own.
+
 ## [0.6.1] - 2026-11-27
 
 ### Added

@@ -20,7 +20,7 @@ from llmsetup.types import ModelSpec, RuntimeConfig
 from llmsetup.util import http
 from llmsetup.util.fs import app_dir, ensure_dir
 from llmsetup.util.log import Console
-from llmsetup.util.proc import first_line, run, spawn, which
+from llmsetup.util.proc import run, spawn, version_line, which
 
 #: Flags that stand alone, so filtering must not swallow the token after them.
 _VALUELESS_FLAGS = {
@@ -59,7 +59,7 @@ class LlamaCppRuntime(Runtime):
 
     def version(self) -> Optional[str]:
         result = run([self.binary, "--version"], timeout=15)
-        return first_line(result.output) if result.output else None
+        return version_line(result.output) if result.output else None
 
     def ensure_model(self, spec: ModelSpec, config: RuntimeConfig,
                      console: Console) -> RuntimeConfig:
