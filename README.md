@@ -10,7 +10,7 @@
 ```bash
 pip install llmsetup
 llmsetup setup                    # finds your hardware, picks and tunes a model, starts it, proves it works
-llmsetup connect claude-code      # or opencode, aider, continue, zed, goose, qwen-code
+llmsetup connect claude-code      # or opencode, aider, cline, continue, zed, goose, ...
 llmsetup undo                     # put back everything it changed
 ```
 
@@ -24,8 +24,9 @@ llmsetup undo                     # put back everything it changed
   calls, long context, vision) before calling the setup done, and repairs or
   falls back on its own when something fails.
 - **Connected.** It writes the model into OpenCode, Continue, Aider, Zed, Qwen
-  Code and Goose configs, prints Claude Code's and Codex's launch settings, and
-  registers it with Ollama, LM Studio and Jan.
+  Code and Goose configs, prints Claude Code's and Codex's launch settings and
+  what to enter in Cline, Roo Code and Kilo Code, and registers it with Ollama,
+  LM Studio and Jan.
 - **Reversible.** Every change outside its own folder is recorded; `llmsetup
   undo` reverses a run and `llmsetup disconnect` takes a tool back off.
 
@@ -230,6 +231,7 @@ llmsetup connect goose           # its own provider file, then how to start Goos
 llmsetup connect claude-code     # the launch command; --project writes .claude/settings.local.json
 llmsetup connect codex           # the ~/.codex/config.toml provider and profile
 llmsetup connect crush           # the crushrc lines that add it
+llmsetup connect cline           # what to enter in its settings (also roo-code, kilo-code)
 ```
 
 It merges an llmsetup entry and keeps everything else in the file, replaces
@@ -239,8 +241,8 @@ loses them. Goose keeps each custom provider in a file of its own, so `connect
 goose` writes `custom_providers/llmsetup.json` and says how to start a session
 on it; a server key stays in the `LLMSETUP_API_KEY` environment variable rather
 than the file. Crush now reads `crushrc` command files, so `connect crush`
-prints the lines to add. Open WebUI and Cursor are set up in their own screens,
-so `connect` prints the steps. Claude Code needs a server that speaks the Anthropic Messages
+prints the lines to add. Open WebUI, Cursor, Cline, Roo Code and Kilo Code are set up in
+their own screens, so `connect` prints what to enter there. Claude Code needs a server that speaks the Anthropic Messages
 API (llama.cpp from January 2026, Ollama, LM Studio 0.4.1 or later) and its
 prompts need at least 32K tokens of context; `connect claude-code` prints the
 per-launch command, and writes settings only for one project with `--project`,

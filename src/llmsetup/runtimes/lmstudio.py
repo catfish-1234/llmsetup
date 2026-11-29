@@ -18,7 +18,7 @@ from llmsetup.runtimes.registry import register
 from llmsetup.types import ModelSpec, RuntimeConfig
 from llmsetup.util import http
 from llmsetup.util.log import Console
-from llmsetup.util.proc import first_line, format_command, run, which
+from llmsetup.util.proc import format_command, run, version_line, which
 
 DEFAULT_PORT = 1234
 
@@ -49,7 +49,7 @@ class LmStudioRuntime(Runtime):
 
     def version(self) -> Optional[str]:
         result = run(["lms", "version"], timeout=10)
-        return first_line(result.output) if result.ok else None
+        return version_line(result.output) if result.ok else None
 
     def ensure_model(self, spec: ModelSpec, config: RuntimeConfig,
                      console: Console) -> RuntimeConfig:

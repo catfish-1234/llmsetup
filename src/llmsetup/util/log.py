@@ -48,13 +48,42 @@ def wrap_line(line: str, columns: int) -> str:
     return "\n".join(rows)
 
 
+# Plain stand-ins for the symbols llmsetup prints, used when the stream's
+# encoding has no room for them. Output piped or redirected on Windows is
+# cp1252, and Python writes what cp1252 lacks to stderr as "✓" escapes
+# rather than failing, so those escapes would land in a pasted bug report.
+_PLAIN = {"✓": "+", "✗": "x", "→": "->", "…": "..."}
+
+
+def _encodable(text: str, encoding: str) -> str:
+    """`text` with each character `encoding` lacks swapped for a stand-in or "?"."""
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        pass
+    out = []
+    for char in text:
+        try:
+            char.encode(encoding)
+            out.append(char)
+        except UnicodeEncodeError:
+            out.append(_PLAIN.get(char, "?"))
+    return "".join(out)
+
+
 def write_console(stream: TextIO, text: str) -> None:
     """Keep legacy Windows consoles usable without changing their code page."""
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text = _encodable(text, encoding)
+        except LookupError:
+            pass
     try:
         stream.write(text)
     except UnicodeEncodeError:
-        encoding = getattr(stream, "encoding", None) or "ascii"
-        stream.write(text.encode(encoding, errors="replace").decode(encoding))
+        stream.write(_encodable(text, "ascii"))
     stream.flush()
 
 

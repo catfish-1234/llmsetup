@@ -24,7 +24,7 @@ from llmsetup.util import http
 from llmsetup.util.fs import app_dir, ensure_dir, write_text
 from llmsetup.util.log import Console
 from llmsetup.util.modelfile import modelfile_bare, modelfile_string, modelfile_text
-from llmsetup.util.proc import first_line, format_command, run, spawn, which
+from llmsetup.util.proc import format_command, run, spawn, version_line, which
 
 DEFAULT_PORT = 11434
 
@@ -48,7 +48,7 @@ class OllamaRuntime(Runtime):
 
     def version(self) -> Optional[str]:
         result = run(["ollama", "--version"], timeout=10)
-        return first_line(result.output) if result.ok else None
+        return version_line(result.output) if result.ok else None
 
     def derived_name(self, spec: ModelSpec) -> str:
         """Tag for our tuned variant. Kept distinct so we never shadow their model."""
