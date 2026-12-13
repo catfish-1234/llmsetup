@@ -85,3 +85,15 @@ def test_model_listing_sends_endpoint_auth_headers(monkeypatch):
     client = OpenAIClient(Endpoint("http://localhost", "m", "external",
                                   headers={"Authorization": "Bearer test-token"}))
     assert client.list_models() == {"ok": True, "ids": ["m"]}
+
+
+@pytest.mark.parametrize("payload", [
+    None, [], {"data": "wrong"}, {"data": [None]}, {"data": []},
+])
+def test_malformed_embedding_envelopes_are_reported_as_failures(payload, monkeypatch):
+    monkeypatch.setattr("llmsetup.util.http.request", lambda *a, **kw:
+                        HttpResponse(200, json.dumps(payload)))
+    client = OpenAIClient(Endpoint("http://localhost", "m", "external"))
+    result = client.embed(["text"])
+    assert result["ok"] is False
+    assert result["error"] == "malformed embeddings response"

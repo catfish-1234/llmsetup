@@ -9,7 +9,7 @@ import yaml
 
 from llmsetup import changes
 from llmsetup.cli import main
-from llmsetup.connect import ConnectRefused, Target, connect, strip_jsonc
+from llmsetup.connect import ConnectRefused, Target, connect, disconnect, strip_jsonc
 from llmsetup.runtimes.base import Endpoint
 from llmsetup.types import RuntimeConfig
 
@@ -72,11 +72,69 @@ def test_a_file_with_comments_is_left_alone_unless_rewrite(tmp_path, target):
     assert doc["language_models"]["openai"]["available_models"][0]["max_tokens"] == 16384
 
 
+def test_zed_reconnects_when_its_only_models_are_managed(tmp_path, target):
+    path = tmp_path / "settings.json"
+    connect("zed", target, path=path)
+    target.endpoint.base_url = "http://127.0.0.1:9000"
+    connect("zed", target, path=path)
+    openai = json.loads(path.read_text())["language_models"]["openai"]
+    assert openai["api_url"] == "http://127.0.0.1:9000/v1"
+    assert len(openai["available_models"]) == 1
+
+
+def test_zed_will_not_repoint_managed_models_from_a_remote_provider(tmp_path, target):
+    path = tmp_path / "settings.json"
+    connect("zed", target, path=path)
+    doc = json.loads(path.read_text())
+    doc["language_models"]["openai"]["api_url"] = "https://api.example.com/v1"
+    path.write_text(json.dumps(doc))
+    original = path.read_text()
+    target.endpoint.base_url = "http://127.0.0.1:9000"
+    with pytest.raises(ConnectRefused, match="will not replace"):
+        connect("zed", target, path=path)
+    assert path.read_text() == original
+
+
+def test_zed_does_not_repoint_a_mixed_provider_on_reconnect(tmp_path, target):
+    path = tmp_path / "settings.json"
+    connect("zed", target, path=path)
+    doc = json.loads(path.read_text())
+    doc["language_models"]["openai"]["available_models"].append({"name": "mine", "display_name": "Mine"})
+    path.write_text(json.dumps(doc))
+    original = path.read_text()
+    target.endpoint.base_url = "http://127.0.0.1:9000"
+    with pytest.raises(ConnectRefused, match="will not replace"):
+        connect("zed", target, path=path)
+    assert path.read_text() == original
+
+
+def test_zed_rejects_non_object_openai_provider(tmp_path, target):
+    path = tmp_path / "settings.json"
+    original = json.dumps({"language_models": {"openai": []}})
+    path.write_text(original)
+    with pytest.raises(ConnectRefused, match=r"openai.*not an object"):
+        connect("zed", target, path=path)
+    assert path.read_text() == original
+
+
 def test_zed_will_not_repoint_a_real_openai_provider(tmp_path, target):
     path = tmp_path / "settings.json"
-    path.write_text(json.dumps({"language_models": {"openai": {"api_url": "https://api.example.com/v1"}}}))
+    original = json.dumps({"language_models": {"openai": {
+        "api_url": "https://api.example.com/v1", "available_models": [{"name": "mine"}]}}})
+    path.write_text(original)
     with pytest.raises(ConnectRefused, match=r"api.example.com"):
         connect("zed", target, path=path)
+    assert path.read_text() == original
+
+
+def test_zed_will_not_replace_an_unmanaged_model_with_the_same_name(tmp_path, target):
+    path = tmp_path / "settings.json"
+    original = json.dumps({"language_models": {"openai": {
+        "available_models": [{"name": target.model, "display_name": "My model"}]}}})
+    path.write_text(original)
+    with pytest.raises(ConnectRefused, match="did not add"):
+        connect("zed", target, path=path)
+    assert path.read_text() == original
 
 
 def test_continue_keeps_your_models_and_replaces_only_its_own(tmp_path, target):
@@ -114,6 +172,78 @@ def test_dry_run_writes_nothing(tmp_path, target):
 def test_strip_jsonc_keeps_slashes_inside_strings():
     text = '{"url": "http://x//y", /* note */ "a": [1, 2,], // tail\n "b": "/*not a comment*/"}'
     assert json.loads(strip_jsonc(text)) == {"url": "http://x//y", "a": [1, 2], "b": "/*not a comment*/"}
+
+
+def test_strip_jsonc_preserves_escaped_strings_and_trailing_commas():
+    value = 'quote: " backslash: \\\\ comma: ,} and ,] // /* not comments */'
+    text = '{"value": ' + json.dumps(value) + ', "items": ["x,}", "y,]",],}'
+    assert json.loads(strip_jsonc(text)) == {"value": value, "items": ["x,}", "y,]"]}
+
+
+def test_connect_rejects_trailing_comma_after_top_level_object(tmp_path, target):
+    path = tmp_path / "settings.json"
+    original = '{"theme":"dark"},'
+    path.write_text(original)
+    with pytest.raises(ConnectRefused, match="could not be parsed"):
+        connect("zed", target, path=path)
+    assert path.read_text() == original
+
+
+@pytest.mark.parametrize("text", ['{"a": 1, /* unclosed', '{"a": 1, // comment\\n'])
+def test_connect_refuses_malformed_jsonc_without_changing_the_file(tmp_path, target, text):
+    path = tmp_path / "settings.json"
+    path.write_text(text)
+    with pytest.raises(ConnectRefused, match="could not be parsed"):
+        connect("zed", target, path=path, rewrite=True)
+    assert path.read_text() == text
+
+
+def test_zed_disconnect_preserves_unowned_local_provider_and_removes_its_own(tmp_path, target):
+    path = tmp_path / "settings.json"
+    target.endpoint.base_url = "http://127.0.0.1:9999"
+    original = json.dumps({"language_models": {"openai": {
+        "api_url": target.base, "available_models": [{"name": "mine"}]}}})
+    path.write_text(original)
+    assert disconnect("zed", path=path)["changed"] is False
+    assert path.read_text() == original
+
+    connect("zed", target, path=path)
+    connected = json.loads(path.read_text())["language_models"]["openai"]
+    assert connected["api_url"] == target.base
+    assert {"name": "mine"} in connected["available_models"]
+    dry_run = disconnect("zed", path=path, dry_run=True)
+    assert dry_run["changed"] and path.exists()
+    disconnect("zed", path=path)
+    doc = json.loads(path.read_text())
+    assert doc["language_models"]["openai"] == {
+        "api_url": target.base, "available_models": [{"name": "mine"}]}
+def test_claude_code_disconnect_requires_more_than_a_local_url(tmp_path, target):
+    path = tmp_path / "settings.json"
+    original = json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://localhost:8080",
+                                   "MY_VAR": "keep"}})
+    path.write_text(original)
+    assert disconnect("claude_code", path=path)["changed"] is False
+    assert path.read_text() == original
+
+    connect("claude_code", target, path=path)
+    disconnect("claude_code", path=path)
+    assert json.loads(path.read_text()) == {"env": {"MY_VAR": "keep"}}
+
+
+def test_qwen_disconnect_does_not_remove_an_unowned_key_env(tmp_path):
+    path = tmp_path / "settings.json"
+    original = json.dumps({"env": {"LLMSETUP_API_KEY": "my-key"}})
+    path.write_text(original)
+    assert disconnect("qwen_code", path=path)["changed"] is False
+    assert path.read_text() == original
+
+
+def test_goose_disconnect_keeps_an_unnamed_object(tmp_path):
+    path = tmp_path / "provider.json"
+    original = json.dumps({"engine": "openai", "base_url": "http://localhost:8080"})
+    path.write_text(original)
+    assert disconnect("goose", path=path)["changed"] is False
+    assert path.read_text() == original
 
 
 class TestCommand:
@@ -241,6 +371,14 @@ class TestQwenCodeGooseAndCrush:
         path.write_text(json.dumps({"name": "corp", "engine": "openai"}))
         with pytest.raises(ConnectRefused, match="not llmsetup's"):
             connect("goose", target, path=path)
+
+    def test_goose_refuses_to_replace_an_unnamed_provider_file(self, tmp_path, target):
+        path = tmp_path / "llmsetup.json"
+        original = json.dumps({"engine": "openai", "base_url": "https://provider.example/v1"})
+        path.write_text(original)
+        with pytest.raises(ConnectRefused, match="not llmsetup's"):
+            connect("goose", target, path=path)
+        assert path.read_text() == original
 
     def test_goose_has_no_project_file(self, target):
         with pytest.raises(ConnectRefused, match="per-project"):

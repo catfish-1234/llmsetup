@@ -15,6 +15,7 @@ Tools configured only through their own UI (Open WebUI, Cursor) get the exact st
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import platform
@@ -183,16 +184,26 @@ def _merge_zed(doc: Dict[str, Any], target: Target) -> Dict[str, Any]:
     if not isinstance(models, dict):
         raise ConnectRefused("its `language_models` field is not an object")
     openai = models.setdefault("openai", {})
+    if not isinstance(openai, dict):
+        raise ConnectRefused("its `language_models.openai` field is not an object")
     current = str(openai.get("api_url") or "")
-    # Zed has one OpenAI provider. Pointing it at llmsetup when it already points at a real
-    # OpenAI-compatible service would quietly break that, so only a local or empty URL is replaced.
-    if current and not re.match(r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)", current):
-        raise ConnectRefused(f"Zed's OpenAI provider already points at {current}, which connect will not replace")
-    openai["api_url"] = target.base
     listed = openai.get("available_models") or []
+    if not isinstance(listed, list):
+        raise ConnectRefused("its `available_models` field is not a list")
+    managed = [model for model in listed if isinstance(model, dict) and
+               str(model.get("display_name", "")).endswith(MARK)]
+    if current and current != target.base and (not _LOCAL_URL.match(current) or
+                                                not managed or len(managed) != len(listed)):
+        raise ConnectRefused(f"Zed's OpenAI provider already points at {current}, which connect will not replace")
+    if any(isinstance(model, dict) and model.get("name") == target.model and
+           not str(model.get("display_name", "")).endswith(MARK) for model in listed):
+        raise ConnectRefused(f"Zed already lists `{target.model}` in a model it did not add")
     entry = {"name": target.model, "display_name": f"{target.model} {MARK}",
              "max_tokens": target.config.context_tokens}
-    openai["available_models"] = [m for m in listed if not (isinstance(m, dict) and m.get("name") == target.model)] + [entry]
+    openai["api_url"] = target.base
+    openai["available_models"] = [m for m in listed if not (
+        isinstance(m, dict) and str(m.get("display_name", "")).endswith(MARK) and m.get("name") == target.model
+    )] + [entry]
     return doc
 
 
@@ -232,8 +243,9 @@ def _merge_qwen_code(doc: Dict[str, Any], target: Target) -> Dict[str, Any]:
 
 
 def _merge_goose(doc: Dict[str, Any], target: Target) -> Dict[str, Any]:
-    if doc and doc.get("name") not in (None, "llmsetup"):
-        raise ConnectRefused(f"it defines a provider named {doc.get('name')!r}, not llmsetup's")
+    if doc and doc.get("name") != "llmsetup":
+        name = f" named {doc['name']!r}" if "name" in doc else ""
+        raise ConnectRefused(f"it defines a provider{name}, not llmsetup's")
     key = target.api_key
     return {
         "name": "llmsetup",
@@ -439,11 +451,13 @@ def _strip_zed(doc: Dict[str, Any]) -> Dict[str, Any]:
     openai = models["openai"]
     listed = openai.get("available_models")
     if isinstance(listed, list):
-        openai["available_models"] = [m for m in listed if not (
-            isinstance(m, dict) and str(m.get("display_name", "")).endswith(MARK))]
-        _prune(openai, "available_models")
-    if "available_models" not in openai and _LOCAL_URL.match(str(openai.get("api_url", ""))):
-        del openai["api_url"]
+        ours = [m for m in listed if isinstance(m, dict) and
+                str(m.get("display_name", "")).endswith(MARK)]
+        if ours:
+            openai["available_models"] = [m for m in listed if m not in ours]
+            _prune(openai, "available_models")
+            if "available_models" not in openai and _LOCAL_URL.match(str(openai.get("api_url", ""))):
+                del openai["api_url"]
     _prune(models, "openai")
     _prune(doc, "language_models")
     return doc
@@ -454,13 +468,38 @@ _CLAUDE_CODE_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MO
                      "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL")
 
 
-def _strip_claude_code(doc: Dict[str, Any]) -> Dict[str, Any]:
+def _strip_claude_code(doc: Dict[str, Any], path: Optional[Path] = None) -> Dict[str, Any]:
     env = doc.get("env")
-    # Only a local base URL is llmsetup's; a proxy or gateway someone configured is left alone.
-    if isinstance(env, dict) and _LOCAL_URL.match(str(env.get("ANTHROPIC_BASE_URL", ""))):
-        for key in _CLAUDE_CODE_KEYS:
-            env.pop(key, None)
-        _prune(doc, "env")
+    if not isinstance(env, dict):
+        return doc
+    owned_hashes: Dict[str, str] = {}
+    if path is not None:
+        path_identity = changes.path_identity(path)
+        action: Dict[str, Any] = next((item for item in reversed(changes.pending_changes())
+                       if item.get("kind") == "modified" and item.get("target") == "claude_code" and
+                       item.get("path") and
+                       changes.path_identity(Path(item["path"]), item.get("parent_resolved")) == path_identity), {})
+        owned_hashes = action.get("owned_hashes", {})
+    if owned_hashes:
+        base_url = env.get("ANTHROPIC_BASE_URL")
+        base_url_hash = owned_hashes.get("ANTHROPIC_BASE_URL")
+        if base_url_hash and (not isinstance(base_url, str) or
+                              hashlib.sha256(base_url.encode()).hexdigest() != base_url_hash):
+            return doc
+        for key, digest in owned_hashes.items():
+            value = env.get(key)
+            if isinstance(value, str) and hashlib.sha256(value.encode()).hexdigest() == digest:
+                env.pop(key, None)
+    else:
+        # Older journals have no value digests; keep the conservative ownership check.
+        models = [env.get(key) for key in _CLAUDE_CODE_KEYS[2:]]
+        same_model = (all(isinstance(model, str) and model for model in models) and
+                      all(model == models[0] for model in models))
+        if (_LOCAL_URL.match(str(env.get("ANTHROPIC_BASE_URL", ""))) and same_model and
+                isinstance(env.get("ANTHROPIC_AUTH_TOKEN"), str) and env["ANTHROPIC_AUTH_TOKEN"]):
+            for key in _CLAUDE_CODE_KEYS:
+                env.pop(key, None)
+    _prune(doc, "env")
     return doc
 
 
@@ -475,7 +514,7 @@ def _strip_qwen_code(doc: Dict[str, Any]) -> Dict[str, Any]:
         _prune(providers, "openai")
         _prune(doc, "modelProviders")
     env = doc.get("env")
-    if isinstance(env, dict):
+    if isinstance(env, dict) and removed:
         env.pop(KEY_ENV, None)
         _prune(doc, "env")
     model = doc.get("model")
@@ -515,28 +554,9 @@ INSTRUCTIONS_ONLY = {"open_webui", "cursor", "custom_openai", "codex", "crush", 
 # --------------------------------------------------------------------------- #
 
 
-def _json_comments(text: str) -> bool:
-    """True when JSON text carries // or /* */ comments outside its strings (JSONC)."""
-    in_string = escaped = False
-    for i, ch in enumerate(text):
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch == "/" and text[i + 1:i + 2] in ("/", "*"):
-            return True
-    return False
-
-
-def strip_jsonc(text: str) -> str:
-    """JSONC to JSON: comments outside strings removed, and trailing commas."""
+def _strip_jsonc(text: str) -> tuple[str, bool]:
     out: List[str] = []
-    i, in_string, escaped = 0, False, False
+    i, in_string, escaped, commented = 0, False, False, False
     while i < len(text):
         ch = text[i]
         if in_string:
@@ -553,15 +573,59 @@ def strip_jsonc(text: str) -> str:
             out.append(ch)
             i += 1
         elif text.startswith("//", i):
+            commented = True
             end = text.find("\n", i)
-            i = len(text) if end < 0 else end
+            if end < 0:
+                i = len(text)
+            else:
+                out.append("\n")
+                i = end + 1
         elif text.startswith("/*", i):
+            commented = True
             end = text.find("*/", i + 2)
-            i = len(text) if end < 0 else end + 2
+            if end < 0:
+                raise ValueError("unclosed JSONC block comment")
+            out.append(" ")
+            i = end + 2
         else:
             out.append(ch)
             i += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+    cleaned = "".join(out)
+    result: List[str] = []
+    i = 0
+    in_string = escaped = False
+    while i < len(cleaned):
+        ch = cleaned[i]
+        if in_string:
+            result.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+        elif ch == '"':
+            in_string = True
+            result.append(ch)
+            i += 1
+        elif ch == ",":
+            following = i + 1
+            while following < len(cleaned) and cleaned[following].isspace():
+                following += 1
+            if following >= len(cleaned) or cleaned[following] not in "}]":
+                result.append(ch)
+            i += 1
+        else:
+            result.append(ch)
+            i += 1
+    return "".join(result), commented
+
+
+def strip_jsonc(text: str) -> str:
+    """JSONC to JSON: comments outside strings removed, and trailing commas."""
+    return _strip_jsonc(text)[0]
 
 
 def _yaml_comments(text: str) -> bool:
@@ -612,7 +676,9 @@ def connect(harness_id: str, target: Target, *, path: Optional[Path] = None, pro
     for created in reversed(new_folders):
         changes.created_dir(harness_id, created)
     write_text(path, text)
-    changes.modified(harness_id, path, backup)
+    owned_hashes = ({key: hashlib.sha256(value.encode()).hexdigest()
+                     for key, value in claude_code_env(target).items()} if harness_id == "claude_code" else {})
+    changes.modified(harness_id, path, backup, owned_hashes=owned_hashes)
     result["backup"] = str(backup) if backup else None
     return result
 
@@ -621,11 +687,17 @@ def _load(harness: Harness, original: Optional[str], rewrite: bool,
           refuse: Callable[[str], ConnectRefused]) -> Dict[str, Any]:
     if original is None or not original.strip():
         return {}
-    commented = _json_comments(original) if harness.format == "json" else _yaml_comments(original)
+    if harness.format == "json":
+        try:
+            cleaned, commented = _strip_jsonc(original)
+        except ValueError as exc:
+            raise refuse(f"it could not be parsed ({exc})") from None
+    else:
+        cleaned, commented = original, _yaml_comments(original)
     if commented and not rewrite:
         raise refuse("it has comments, which rewriting it would remove")
     try:
-        loaded = json.loads(strip_jsonc(original)) if harness.format == "json" else yaml.safe_load(original)
+        loaded = json.loads(cleaned) if harness.format == "json" else yaml.safe_load(original)
     except (ValueError, yaml.YAMLError) as exc:
         raise refuse(f"it could not be parsed ({exc})") from None
     if loaded is not None and not isinstance(loaded, dict):
@@ -661,8 +733,10 @@ def disconnect(harness_id: str, *, path: Optional[Path] = None, project: bool = 
     original = path.read_text(encoding="utf-8")
     if harness.owned:
         doc = _load(harness, original, True, refuse)
-        if doc.get("name") not in (None, "llmsetup"):
+        if doc.get("name") is not None and doc.get("name") != "llmsetup":
             raise refuse(f"it defines a provider named {doc.get('name')!r}, not llmsetup's")
+        if doc.get("name") != "llmsetup":
+            return result
         result.update(changed=True, removed=True)
         if not dry_run:
             backup = changes.backup_before_edit(path)
@@ -675,7 +749,7 @@ def disconnect(harness_id: str, *, path: Optional[Path] = None, project: bool = 
     doc = _load(harness, original, rewrite, refuse)
     before = json.dumps(doc, sort_keys=True)
     assert harness.strip is not None
-    stripped = harness.strip(doc)
+    stripped = _strip_claude_code(doc, path) if harness_id == "claude_code" else harness.strip(doc)
     if json.dumps(stripped, sort_keys=True) == before:
         return result
     text = _dump(harness, stripped)

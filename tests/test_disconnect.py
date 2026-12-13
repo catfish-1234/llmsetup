@@ -62,6 +62,29 @@ def test_undo_reverses_a_disconnect(tmp_path, target):
     assert path.read_text() == connected
 
 
+def test_undo_of_disconnect_keeps_replaced_config_path(tmp_path, target):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    path = config_dir / "settings.json"
+    connect("zed", target, path=path)
+    with changes.run("disconnect"):
+        disconnect("zed", path=path)
+
+    moved = tmp_path / "moved"
+    config_dir.rename(moved)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        config_dir.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+
+    outcome = changes.undo(changes.pending_changes(), force=True)[0]
+    assert outcome["status"] == "kept"
+    assert not path.exists()
+    assert list(outside.iterdir()) == []
+
+
 def test_zed_keeps_a_model_you_added_beside_llmsetups(tmp_path, target):
     path = tmp_path / "settings.json"
     connect("zed", target, path=path)
@@ -95,6 +118,44 @@ def test_aider_keys_set_by_you_are_not_llmsetups(tmp_path):
     assert yaml.safe_load(aider.read_text()) == mine
 
 
+def test_claude_disconnect_preserves_manual_alias_and_removes_matching_settings(tmp_path, target):
+    path = tmp_path / ".claude" / "settings.local.json"
+    credential = "llmsetup-test-token-123"
+    target.endpoint.headers["Authorization"] = f"Bearer {credential}"
+    connect("claude_code", target, path=path)
+    written = json.loads(path.read_text())["env"]
+    assert written["ANTHROPIC_AUTH_TOKEN"] == credential
+    doc = json.loads(path.read_text())
+    doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = {"my": "manual edit"}
+    path.write_text(json.dumps(doc))
+    disconnect("claude_code", path=path)
+    env = json.loads(path.read_text())["env"]
+    assert env == {"ANTHROPIC_DEFAULT_HAIKU_MODEL": {"my": "manual edit"}}
+    assert credential not in changes.journal_path().read_text()
+
+
+def test_claude_disconnect_handles_malformed_alias_without_hashing_it(tmp_path, target):
+    path = tmp_path / ".claude" / "settings.local.json"
+    connect("claude_code", target, path=path)
+    doc = json.loads(path.read_text())
+    doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = ["manual"]
+    path.write_text(json.dumps(doc))
+    disconnect("claude_code", path=path)
+    assert json.loads(path.read_text())["env"] == {"ANTHROPIC_DEFAULT_HAIKU_MODEL": ["manual"]}
+
+
+def test_claude_legacy_disconnect_keeps_manual_values_and_local_url_is_not_ownership(tmp_path, target):
+    path = tmp_path / ".claude" / "settings.local.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"env": {
+        "ANTHROPIC_BASE_URL": "http://localhost:8080",
+        "ANTHROPIC_AUTH_TOKEN": "mine",
+        "ANTHROPIC_MODEL": "a", "ANTHROPIC_DEFAULT_OPUS_MODEL": "b",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "c", "ANTHROPIC_DEFAULT_HAIKU_MODEL": ["d"]}}))
+    assert disconnect("claude_code", path=path)["changed"] is False
+    assert "ANTHROPIC_BASE_URL" in json.loads(path.read_text())["env"]
+
+
 def test_claude_code_leaves_a_gateway_you_configured(tmp_path, target):
     path = tmp_path / ".claude" / "settings.local.json"
     connect("claude_code", target, path=path)
@@ -104,6 +165,36 @@ def test_claude_code_leaves_a_gateway_you_configured(tmp_path, target):
     gateway = {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example.com", "ANTHROPIC_MODEL": "x"}}
     path.write_text(json.dumps(gateway))
     assert disconnect("claude_code", path=path)["changed"] is False
+
+
+def test_claude_disconnect_matches_project_path_aliases(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = Path(".claude/settings.local.json")
+    assert main(["connect", "claude_code", "--project", "--base-url", "http://127.0.0.1:11435",
+                 "--model", "qwen3:8b", "--api-key", "llmsetup-test-token"]) == 0
+    doc = json.loads(config.read_text())
+    doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = "my-manual-alias"
+    config.write_text(json.dumps(doc))
+
+    assert main(["disconnect", "claude_code", "--config", str(config)]) == 0
+    assert json.loads(config.read_text())["env"] == {
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "my-manual-alias"
+    }
+
+
+def test_claude_disconnect_leaves_whole_gateway_routing_block_untouched(tmp_path, target):
+    path = tmp_path / ".claude" / "settings.local.json"
+    target.endpoint.headers["Authorization"] = "Bearer llmsetup-test-token"
+    connect("claude_code", target, path=path)
+    doc = json.loads(path.read_text())
+    doc["env"]["ANTHROPIC_BASE_URL"] = "https://gateway.example.test/v1"
+    doc["env"]["ANTHROPIC_AUTH_TOKEN"] = "user-gateway-token"
+    doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = "my-manual-alias"
+    path.write_text(json.dumps(doc))
+    before = path.read_text()
+
+    assert disconnect("claude_code", path=path)["changed"] is False
+    assert path.read_text() == before
 
 
 def test_qwen_code_drops_its_entry_key_and_selection(tmp_path, target):

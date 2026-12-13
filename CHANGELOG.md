@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Setup rejects incomplete split GGUFs and no longer mistakes a partial download of unknown
+  total size for a finished model.
+- Verification rejects malformed tool calls, JSON that fails the requested schema, and
+  invalid embedding vectors instead of reporting those capabilities as working.
+- `connect` preserves punctuation inside JSON strings. `disconnect` leaves unrelated local
+  providers alone. `undo` protects replaced paths and reports individual failures without
+  abandoning independent changes.
+
 ## [0.6.2] - 2026-11-28
 
 ### Added

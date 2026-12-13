@@ -283,14 +283,25 @@ def pick_gguf(files: List[RemoteFile], quant: str,
 
 
 def sibling_shards(files: List[RemoteFile], first: RemoteFile) -> List[RemoteFile]:
-    """All shards belonging to the same split GGUF as ``first``."""
+    """All shards belonging to the same complete split GGUF as ``first``."""
     if not first.is_split:
         return [first]
     group = first.split_group
-    return sorted(
-        (f for f in files if f.is_split and f.split_group == group),
-        key=lambda f: f.filename,
-    )
+    shards = [f for f in files if f.is_split and f.split_group == group]
+    parsed = [re.fullmatch(r".+-(\d{5})-of-(\d{5})\.gguf", f.filename)
+              for f in shards]
+    if any(match is None for match in parsed):
+        raise ProvisionError(f"inconsistent split GGUF metadata for {group}")
+    totals = {int(match[2]) for match in parsed if match}
+    indices = [int(match[1]) for match in parsed if match]
+    if (len(totals) != 1 or len(indices) != len(set(indices)) or
+            set(indices) != set(range(1, next(iter(totals)) + 1)) or
+            any(f.repo != first.repo or f.revision != first.revision or
+                (f.size is not None and
+                 (not isinstance(f.size, int) or isinstance(f.size, bool) or f.size < 0))
+                for f in shards)):
+        raise ProvisionError(f"incomplete or inconsistent split GGUF {group}")
+    return sorted(shards, key=lambda f: f.filename)
 
 
 def download_file(
@@ -312,20 +323,26 @@ def download_file(
 
     deadline = time.monotonic() + total_timeout
     attempt = 0
+    force_full = False
+    full_part = part.with_suffix(part.suffix + ".full")
     while True:
         existing = part.stat().st_size if part.exists() else 0
         if remote.size is not None and existing > remote.size:
             part.unlink()
             existing = 0
-        headers = {"Range": f"bytes={existing}-"} if existing else {}
+        full_retry = force_full
+        headers = {"Range": f"bytes={existing}-"} if existing and not full_retry else {}
+        transfer_path = full_part if full_retry else part
 
         try:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"download timed out after {total_timeout:g}s")
             req = hub_request(remote.url, headers)
             with urllib.request.urlopen(req, timeout=min(timeout, deadline - time.monotonic())) as resp:
+                if full_retry and resp.status == 206:
+                    raise ProvisionError("server returned a partial response to a full download request")
                 # A server that ignores Range restarts the file; don't append to it.
-                mode = "ab" if (existing and resp.status == 206) else "wb"
+                mode = "ab" if (existing and resp.status == 206 and not full_retry) else "wb"
                 if mode == "wb":
                     existing = 0
 
@@ -345,13 +362,16 @@ def download_file(
                             (total is not None and range_total is not None and
                              total != range_total):
                         raise ProvisionError("server returned inconsistent download sizes")
+                    if range_total is None and total is None:
+                        force_full = True
+                        raise OSError("server did not confirm the complete download size")
                     total = total if total is not None else range_total
                     response_size = range_size
                 if total is None and response_size is not None:
                     total = response_size + existing
 
                 downloaded = existing
-                with open(part, mode) as handle:
+                with open(transfer_path, mode) as handle:
                     # HTTPResponse.read(size) can wait for the entire chunk
                     # while a slow peer keeps resetting the socket timeout.
                     read_chunk = getattr(resp, "read1", resp.read)
@@ -369,13 +389,17 @@ def download_file(
                         (response_size is not None and downloaded - existing != response_size):
                     raise OSError(f"incomplete download: received {downloaded} bytes; "
                                   f"expected {total}")
-            os.replace(part, dest)
+            os.replace(transfer_path, dest)
+            if full_retry and part.exists():
+                part.unlink()
             return dest
 
         except (urllib.error.URLError, OSError, http.client.HTTPException, ProvisionError, ValueError) as exc:
+            if full_retry and full_part.exists():
+                full_part.unlink()
             # The final byte may have arrived before a previous process stopped.
             # A 416 confirms the remote length; only promote an exact match.
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 416:
+            if not full_retry and isinstance(exc, urllib.error.HTTPError) and exc.code == 416:
                 match = re.fullmatch(r"bytes \*/(\d+)",
                                      exc.headers.get("Content-Range", ""))
                 if match and existing > 0 and existing == int(match[1]) and \
@@ -391,8 +415,9 @@ def download_file(
                     hint=(f"the partial file is kept at {part}; "
                           "rerun `llmsetup setup` with the same model and options to resume"),
                 ) from None
-            invalid_partial = (isinstance(exc, ProvisionError) or
-                               (isinstance(exc, urllib.error.HTTPError) and exc.code == 416))
+            invalid_partial = (not full_retry and
+                               (isinstance(exc, ProvisionError) or
+                                (isinstance(exc, urllib.error.HTTPError) and exc.code == 416)))
             if invalid_partial and part.exists():
                 part.unlink()
             time.sleep(max(0, min(30, 2 ** attempt, deadline - time.monotonic())))

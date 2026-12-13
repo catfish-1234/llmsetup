@@ -154,3 +154,115 @@ def test_rejected_stale_partial_is_discarded_before_retry(tmp_path, monkeypatch)
     download_file(RemoteFile("a/b", "model.gguf", revision="a" * 40), dest, retries=1)
     assert dest.read_bytes() == b"abcdef"
     assert requests[1].get_header("Range") is None
+
+def test_indeterminate_partial_response_retries_without_losing_prefix(tmp_path, monkeypatch):
+    requests = serve(monkeypatch,
+                     Response(b"def", 206, {"Content-Length": "3",
+                                            "Content-Range": "bytes 3-5/*"}),
+                     Response(b"abcdef", headers={"Content-Length": "6"}))
+    dest = tmp_path / "model.gguf"
+    part = dest.with_suffix(".gguf.part")
+    part.write_bytes(b"abc")
+    download_file(RemoteFile("a/b", "model.gguf", revision="a" * 40),
+                  dest, retries=1)
+    assert dest.read_bytes() == b"abcdef"
+    assert [request.get_header("Range") for request in requests] == ["bytes=3-", None]
+
+    requests = serve(monkeypatch,
+                     Response(b"def", 206, {"Content-Length": "3",
+                                            "Content-Range": "bytes 3-5/*"}),
+                     urllib.error.URLError("connection failed"))
+    failed_dest = tmp_path / "failed.gguf"
+    failed_part = failed_dest.with_suffix(".gguf.part")
+    failed_part.write_bytes(b"abc")
+    with pytest.raises(ProvisionError):
+        download_file(RemoteFile("a/b", "failed.gguf", revision="a" * 40),
+                      failed_dest, retries=1)
+    assert not failed_dest.exists()
+    assert failed_part.read_bytes() == b"abc"
+    assert [request.get_header("Range") for request in requests] == ["bytes=3-", None]
+
+    requests = serve(monkeypatch,
+                     Response(b"def", 206, {"Content-Length": "3",
+                                            "Content-Range": "bytes 3-5/*"}),
+                     Response(b"abcdef", 206, {"Content-Length": "6",
+                                               "Content-Range": "bytes 0-5/6"}))
+    rejected_dest = tmp_path / "rejected.gguf"
+    rejected_part = rejected_dest.with_suffix(".gguf.part")
+    rejected_part.write_bytes(b"abc")
+    with pytest.raises(ProvisionError):
+        download_file(RemoteFile("a/b", "rejected.gguf", revision="a" * 40),
+                      rejected_dest, retries=1)
+    assert not rejected_dest.exists()
+    assert rejected_part.read_bytes() == b"abc"
+    assert [request.get_header("Range") for request in requests] == ["bytes=3-", None]
+
+def test_remote_split_must_be_complete_and_consistent(catalog, monkeypatch):
+    from llmsetup.runtimes.gguf_store import fetch_gguf
+    from llmsetup.util.log import Console
+
+    spec = catalog.require("qwen3-8b")
+    spec.gguf_repo = "a/b"
+    spec.gguf_revision = "a" * 40
+    first = RemoteFile("a/b", "model-Q4_K_M-00001-of-00003.gguf", 1,
+                       spec.gguf_revision)
+    second = RemoteFile("a/b", "model-Q4_K_M-00002-of-00003.gguf", 1,
+                        spec.gguf_revision)
+    third_wrong_total = RemoteFile("a/b", "model-Q4_K_M-00003-of-00004.gguf", 1,
+                                   spec.gguf_revision)
+    monkeypatch.setattr("llmsetup.runtimes.gguf_store.list_repo_files",
+                        lambda *a, **kw: [first, second, third_wrong_total])
+    monkeypatch.setattr("llmsetup.runtimes.gguf_store.download_file",
+                        lambda *a, **kw: pytest.fail("invalid split was downloaded"))
+    with pytest.raises(ProvisionError, match="split GGUF"):
+        fetch_gguf(spec, "Q4_K_M", Console(quiet=True))
+
+
+
+@pytest.mark.parametrize("indices", [(2, 3), (1, 3), (1, 2)])
+def test_remote_split_missing_any_shard_is_rejected(catalog, monkeypatch, indices):
+    from llmsetup.runtimes.gguf_store import fetch_gguf
+    from llmsetup.util.log import Console
+
+    spec = catalog.require("qwen3-8b")
+    spec.gguf_repo = "a/b"
+    spec.gguf_revision = "a" * 40
+    files = [RemoteFile("a/b", f"model-Q4_K_M-{index:05d}-of-00003.gguf", 1,
+                        spec.gguf_revision) for index in indices]
+    monkeypatch.setattr("llmsetup.runtimes.gguf_store.list_repo_files",
+                        lambda *a, **kw: files)
+    monkeypatch.setattr("llmsetup.runtimes.gguf_store.download_file",
+                        lambda *a, **kw: pytest.fail("incomplete split was downloaded"))
+    with pytest.raises(ProvisionError, match="split GGUF"):
+        fetch_gguf(spec, "Q4_K_M", Console(quiet=True))
+
+
+def test_cached_split_precedes_later_monolith(catalog, tmp_path, monkeypatch):
+    from llmsetup.runtimes.gguf_store import find_local, store_path
+
+    spec = catalog.require("qwen3-8b")
+    spec.gguf_revision = "a" * 40
+    directory = store_path(spec, "Q4_K_M")
+    directory.mkdir(parents=True)
+    (directory / "aaa-incomplete-Q4_K_M-00001-of-00002.gguf").write_bytes(b"bad")
+    first = directory / "bbb-complete-Q4_K_M-00001-of-00002.gguf"
+    first.write_bytes(b"one")
+    (directory / "bbb-complete-Q4_K_M-00002-of-00002.gguf").write_bytes(b"two")
+    (directory / "zzz-Q4_K_M.gguf").write_bytes(b"monolith")
+    assert find_local(spec, "Q4_K_M") == first
+
+
+def test_cached_lookup_skips_invalid_group_and_directories(catalog, tmp_path, monkeypatch):
+    from llmsetup.runtimes.gguf_store import find_local, store_path
+
+    spec = catalog.require("qwen3-8b")
+    spec.gguf_revision = "a" * 40
+    directory = store_path(spec, "Q4_K_M")
+    directory.mkdir(parents=True)
+    (directory / "broken-Q4_K_M-00001-of-00003.gguf").write_bytes(b"bad")
+    (directory / "broken-Q4_K_M-00003-of-00003.gguf").write_bytes(b"bad")
+    (directory / "directory-Q4_K_M.gguf").mkdir()
+    expected = directory / "valid-Q4_K_M-00001-of-00002.gguf"
+    expected.write_bytes(b"one")
+    (directory / "valid-Q4_K_M-00002-of-00002.gguf").write_bytes(b"two")
+    assert find_local(spec, "Q4_K_M") == expected

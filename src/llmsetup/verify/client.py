@@ -204,10 +204,17 @@ class OpenAIClient:
         if not response.ok:
             return {"ok": False, "error": (response.error or "") + response.body[:500],
                     "status": response.status}
-        data = response.json() or {}
-        vectors = [item.get("embedding") for item in data.get("data", [])]
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            return {"ok": False, "error": "malformed embeddings response",
+                    "status": response.status}
+        if not data["data"] or any(not isinstance(item, dict) or "embedding" not in item
+                                   for item in data["data"]):
+            return {"ok": False, "error": "malformed embeddings response",
+                    "status": response.status}
+        vectors = [item["embedding"] for item in data["data"]]
         return {"ok": bool(vectors and vectors[0]), "vectors": vectors,
-                "dim": len(vectors[0]) if vectors and vectors[0] else 0}
+                "dim": len(vectors[0]) if isinstance(vectors[0], list) else 0}
 
     # ----------------------------------------------------------------- meta
 
