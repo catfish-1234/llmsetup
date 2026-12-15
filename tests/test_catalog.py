@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import pytest
 
-from llmsetup.catalog.catalog import load_catalog
+from llmsetup.catalog.catalog import Catalog, is_pretrained_base_repo, load_catalog
 from llmsetup.types import Task, UseCaseProfile
 from llmsetup.util.errors import CatalogError
+from llmsetup.util.log import Console
 
 
 class TestIntegrity:
@@ -93,6 +94,61 @@ class TestIntegrity:
 
 
 class TestFiltering:
+    @pytest.mark.parametrize("repo", [
+        "Qwen/Qwen3-Base", "org/foo_Pretrain", "org/foo.Pretrained",
+    ])
+    def test_terminal_pretrained_repo_tokens_are_recognized(self, repo):
+        assert is_pretrained_base_repo(repo)
+
+    @pytest.mark.parametrize("repo", [
+        "Base-Instruct", "BaseModel", "Pretraining", "org/BasePublisher/model",
+        "org/foo-base-instruct",
+    ])
+    def test_other_repo_names_are_not_pretrained_base_tokens(self, repo):
+        assert not is_pretrained_base_repo(repo)
+
+    def test_only_discovered_pretrained_bases_are_filtered_from_chat(self, catalog):
+        from dataclasses import replace
+
+        from conftest import make_hardware
+
+        from llmsetup.planner.plan import build_plan
+
+        base_model = catalog.require("qwen3-8b")
+
+        def model(model_id, repo):
+            return replace(base_model, id=model_id, name=model_id, hf_repo=repo)
+
+        discovered = model("discovered-base", "Qwen/Qwen3-Base")
+        curated = model("curated-base", "Qwen/Qwen3-Base")
+        instruct = model("discovered-instruct", "Qwen/Qwen3-Base-Instruct")
+        entries = [discovered, curated, instruct]
+        catalog = Catalog(entries, {"Q4_K_M": 4.85},
+                          extras={"discovered-base": {"discovered": True},
+                                  "discovered-instruct": {"discovered": True}})
+        profile = UseCaseProfile(tasks=[Task.CHAT])
+
+        assert {m.id for m in catalog.matching(profile)} == {
+            "curated-base", "discovered-instruct",
+        }
+        plan = build_plan(profile, make_hardware(), catalog)
+        assert all(c.model.id != "discovered-base" for c in plan.candidates)
+        assert catalog.unmatched_reasons(profile)["pretrained-only base checkpoint"] == 1
+
+    def test_discovery_skips_terminal_base_repos_before_fetching_config(self, monkeypatch):
+        from llmsetup.catalog import discover
+
+        monkeypatch.setattr(discover, "list_trending", lambda *args: [
+            {"id": "Qwen/Qwen3-Base", "downloads": 10_000, "likes": 100},
+        ])
+
+        def unexpected_fetch(*args, **kwargs):
+            raise AssertionError("pretrained-only base should be skipped by repo name")
+
+        monkeypatch.setattr(discover, "fetch_config", unexpected_fetch)
+        assert discover.discover(Console(quiet=True), min_downloads=0,
+                                 min_likes=0, find_gguf=False) == []
+
     def test_vision_requirement_excludes_text_only_models(self, catalog):
         profile = UseCaseProfile(needs_vision=True, tasks=[Task.CHAT])
         matched = catalog.matching(profile)

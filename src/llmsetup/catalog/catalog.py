@@ -21,6 +21,13 @@ from llmsetup.types import ModelSpec, Task, UseCaseProfile
 from llmsetup.util.errors import CatalogError
 from llmsetup.util.fs import app_dir
 
+
+def is_pretrained_base_repo(repo: str) -> bool:
+    """Whether a Hub repo basename ends in a standalone Base/Pretrain token."""
+    basename = repo.rsplit("/", 1)[-1]
+    return bool(re.search(r"(?:^|[-_.])(?:base|pretrain(?:ed)?)$", basename, re.I))
+
+
 BUNDLED = Path(__file__).parent / "data" / "models.yaml"
 
 # Used when a catalog entry names a quant we have no bits-per-weight figure for.
@@ -114,6 +121,9 @@ class Catalog:
         """
         out = []
         for spec in self.chat_models():
+            if (self.extras.get(spec.id, {}).get("discovered") and
+                    is_pretrained_base_repo(spec.hf_repo or "")):
+                continue
             if not self.satisfies(spec, profile):
                 continue
             out.append(spec)
@@ -148,6 +158,10 @@ class Catalog:
             reasons[key] = reasons.get(key, 0) + 1
 
         for spec in self.chat_models():
+            if (self.extras.get(spec.id, {}).get("discovered") and
+                    is_pretrained_base_repo(spec.hf_repo or "")):
+                bump("pretrained-only base checkpoint")
+                continue
             if self.satisfies(spec, profile):
                 continue
             if profile.needs_vision and not spec.supports_vision:

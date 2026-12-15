@@ -1,5 +1,6 @@
 """Downloads are completed only after their advertised byte counts agree."""
 
+import hashlib
 import io
 import urllib.error
 
@@ -93,6 +94,115 @@ def test_completed_partial_is_confirmed_by_range_response(tmp_path, monkeypatch)
     dest.with_suffix(".gguf.part").write_bytes(b"abcdef")
     download_file(RemoteFile("a/b", "model.gguf", revision="a" * 40), dest, retries=0)
     assert dest.read_bytes() == b"abcdef"
+
+
+def test_digest_accepts_fresh_download_and_existing_file(tmp_path, monkeypatch):
+    content = b"verified bytes"
+    digest = hashlib.sha256(content).hexdigest()
+    remote = RemoteFile("a/b", "model.gguf", len(content), "a" * 40, digest)
+    dest = tmp_path / "model.gguf"
+    serve(monkeypatch, Response(content, headers={"Content-Length": str(len(content))}))
+    download_file(remote, dest)
+    assert dest.read_bytes() == content
+
+    requests = serve(monkeypatch)
+    download_file(remote, dest)
+    assert not requests
+
+
+def test_digest_rejects_same_size_response_and_retries_cleanly(tmp_path, monkeypatch):
+    requests = serve(monkeypatch,
+                     Response(b"bad!", headers={"Content-Length": "4"}),
+                     Response(b"good", headers={"Content-Length": "4"}))
+    remote = RemoteFile("a/b", "model.gguf", 4, "a" * 40,
+                        hashlib.sha256(b"good").hexdigest())
+    dest = tmp_path / "model.gguf"
+    download_file(remote, dest, retries=1)
+    assert dest.read_bytes() == b"good"
+    assert requests[1].get_header("Range") is None
+
+
+def test_digest_rejects_corrupt_resume_prefix_and_redownloads_cleanly(tmp_path, monkeypatch):
+    requests = serve(monkeypatch,
+                     Response(b"!", 206, {"Content-Length": "1",
+                                          "Content-Range": "bytes 4-4/5"}),
+                     Response(b"good!", headers={"Content-Length": "5"}))
+    remote = RemoteFile("a/b", "model.gguf", 5, "a" * 40,
+                        hashlib.sha256(b"good!").hexdigest())
+    dest = tmp_path / "model.gguf"
+    dest.with_suffix(".gguf.part").write_bytes(b"evil")
+    download_file(remote, dest, retries=1)
+    assert dest.read_bytes() == b"good!"
+    assert requests[0].get_header("Range") == "bytes=4-"
+    assert requests[1].get_header("Range") is None
+
+
+def test_digest_checks_416_partial_before_promotion(tmp_path, monkeypatch):
+    requests = serve(monkeypatch,
+                     urllib.error.HTTPError(
+                         "https://example.invalid", 416, "range",
+                         {"Content-Range": "bytes */4"}, None),
+                     Response(b"good", headers={"Content-Length": "4"}))
+    remote = RemoteFile("a/b", "model.gguf", 4, "a" * 40,
+                        hashlib.sha256(b"good").hexdigest())
+    dest = tmp_path / "model.gguf"
+    dest.with_suffix(".gguf.part").write_bytes(b"evil")
+    download_file(remote, dest, retries=1)
+    assert dest.read_bytes() == b"good"
+    assert requests[1].get_header("Range") is None
+
+
+def test_digest_accepts_complete_prefix_after_416(tmp_path, monkeypatch):
+    requests = serve(monkeypatch, urllib.error.HTTPError(
+        "https://example.invalid", 416, "range",
+        {"Content-Range": "bytes */4"}, None))
+    remote = RemoteFile("a/b", "model.gguf", 4, "a" * 40,
+                        hashlib.sha256(b"good").hexdigest())
+    dest = tmp_path / "model.gguf"
+    part = dest.with_suffix(".gguf.part")
+    part.write_bytes(b"good")
+
+    download_file(remote, dest)
+
+    assert dest.read_bytes() == b"good"
+    assert not part.exists()
+    assert len(requests) == 1
+
+
+def test_digest_mismatch_on_416_fails_as_checksum_error(tmp_path, monkeypatch):
+    serve(monkeypatch, urllib.error.HTTPError(
+        "https://example.invalid", 416, "range",
+        {"Content-Range": "bytes */4"}, None))
+    dest = tmp_path / "model.gguf"
+    part = dest.with_suffix(".gguf.part")
+    part.write_bytes(b"evil")
+    remote = RemoteFile("a/b", "model.gguf", 4, "a" * 40,
+                        hashlib.sha256(b"good").hexdigest())
+
+    with pytest.raises(ProvisionError, match="SHA-256 mismatch"):
+        download_file(remote, dest, retries=0)
+
+    assert not dest.exists()
+    assert not part.exists()
+
+
+def test_digest_mismatch_does_not_overwrite_existing_destination(tmp_path, monkeypatch):
+    serve(monkeypatch, Response(b"evil", headers={"Content-Length": "4"}))
+    dest = tmp_path / "model.gguf"
+    dest.write_bytes(b"keep")
+    remote = RemoteFile("a/b", "model.gguf", 4, "a" * 40,
+                        hashlib.sha256(b"good").hexdigest())
+    with pytest.raises(ProvisionError, match="SHA-256 mismatch"):
+        download_file(remote, dest, retries=0)
+    assert dest.read_bytes() == b"keep"
+    assert not dest.with_suffix(".gguf.part").exists()
+
+
+def test_missing_digest_keeps_size_only_behavior(tmp_path, monkeypatch):
+    serve(monkeypatch, Response(b"same", headers={"Content-Length": "4"}))
+    dest = tmp_path / "model.gguf"
+    download_file(RemoteFile("a/b", "model.gguf", 4, "a" * 40), dest)
+    assert dest.read_bytes() == b"same"
 
 
 def test_existing_complete_file_needs_no_request(tmp_path, monkeypatch):

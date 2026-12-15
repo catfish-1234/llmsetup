@@ -24,17 +24,24 @@ def test_listing_and_all_download_urls_use_persisted_commit(monkeypatch):
     def urlopen(request, **kwargs):
         urls.append(request.full_url)
         return io.BytesIO(json.dumps({"sha": SHA, "siblings": [
-            {"rfilename": "model-00001-of-00002.gguf"},
-            {"rfilename": "model-00002-of-00002.gguf"},
-            {"rfilename": "mmproj-f16.gguf"},
+            {"rfilename": "model-00001-of-00002.gguf",
+             "lfs": {"sha256": "b" * 64}},
+            {"rfilename": "model-00002-of-00002.gguf",
+             "lfs": {"sha256": "not-a-digest", "blobId": "c" * 64}},
+            {"rfilename": "mmproj-f16.gguf", "blobId": "d" * 64},
         ]}).encode())
 
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
     files = list_repo_files("a/b")
     assert all(f"/resolve/{SHA}/" in file.url for file in files)
+    assert files[0].sha256 == "b" * 64
+    assert files[1].sha256 is None
+    assert files[2].sha256 is None
     list_repo_files("a/b")
+    assert urls[0].endswith("/api/models/a/b")
     assert sum(url.endswith("/api/models/a/b") for url in urls) == 1
-    assert all(url.endswith(f"/revision/{SHA}") for url in urls[1:])
+    assert all(url.split("?", 1)[0].endswith(f"/revision/{SHA}") for url in urls[1:])
+    assert all(url.endswith("?blobs=true") for url in urls[1:])
 
 
 @pytest.mark.parametrize("revision", [None, "main", "v1", "../bad", "a" * 39])

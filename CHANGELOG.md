@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Downloaded GGUFs are checked against the pinned Hub revision's LFS SHA-256 when provided,
+  including resumed transfers.
+- Automatic chat recommendations skip discovered base checkpoints intended for pretraining.
+  Explicit model selections remain available.
+
 - Setup rejects incomplete split GGUFs and no longer mistakes a partial download of unknown
   total size for a finished model.
 - Verification rejects malformed tool calls, JSON that fails the requested schema, and

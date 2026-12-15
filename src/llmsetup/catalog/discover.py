@@ -26,6 +26,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
+from llmsetup.catalog.catalog import is_pretrained_base_repo
 from llmsetup.download import (
     HF_ENDPOINT,
     hub_request,
@@ -342,6 +343,9 @@ def discover(
             continue
         if _EXCLUDE.search(repo):
             skip("excluded by name")
+            continue
+        if is_pretrained_base_repo(repo):
+            skip("pretrained-only base checkpoint")
             continue
 
         downloads = int(item.get("downloads") or 0)
