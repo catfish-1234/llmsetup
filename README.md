@@ -263,8 +263,11 @@ llmsetup undo --run <id>         # or one run, or --all; --dry-run previews
 ```
 
 Undo removes or restores a file only while it is still what llmsetup left;
-a file edited since is reported and kept, unless `--force`. Downloaded weights
-stay in the shared store; they are llmsetup's own files, not a change to undo.
+a file edited since is reported and kept, unless `--force`. Even with `--force`,
+undo won't replace a directory with a file or write through a replacement link.
+If a change fails, it and any earlier changes that depend on it stay pending
+for a retry. Undo continues with unrelated files. Downloaded weights stay in
+the shared store; they are llmsetup's own files, not a change to undo.
 
 To take a tool off the local model after you have edited its config yourself,
 `llmsetup disconnect <tool>` removes only what `connect` added (the llmsetup

@@ -37,6 +37,7 @@ class RemoteFile:
     filename: str
     size: Optional[int] = None
     revision: Optional[str] = None
+    sha256: Optional[str] = None
 
     @property
     def url(self) -> str:
@@ -122,12 +123,15 @@ def pin_revision(repo: str, revision: Optional[str] = None, timeout: float = 30.
     return sha
 
 
-def _repo_info(repo: str, revision: Optional[str] = None, timeout: float = 30.0) -> dict:
+def _repo_info(repo: str, revision: Optional[str] = None, timeout: float = 30.0,
+               blobs: bool = False) -> dict:
     # Validated then quoted: the value comes from catalog YAML, and an unchecked
     # one with ".." or a query character can redirect the request off /api/models/.
     url = f"{HF_ENDPOINT}/api/models/{urllib.parse.quote(validate_repo(repo), safe='/')}"
     if revision:
         url += f"/revision/{validate_revision(revision)}"
+    if blobs:
+        url += "?blobs=true"
     req = hub_request(url)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -160,12 +164,16 @@ def list_repo_files(repo: str, timeout: float = 30.0,
                     revision: Optional[str] = None) -> List[RemoteFile]:
     """List and download every shard/projector from the same pinned commit."""
     sha = pin_revision(repo, revision, timeout)
-    data = _repo_info(repo, sha, timeout)
+    data = _repo_info(repo, sha, timeout, blobs=True)
     files = []
     for sibling in data.get("siblings", []):
         name = sibling.get("rfilename")
         if name:
-            files.append(RemoteFile(repo, name, sibling.get("size"), sha))
+            lfs = sibling.get("lfs")
+            digest = lfs.get("sha256") if isinstance(lfs, dict) else None
+            digest = digest.lower() if isinstance(digest, str) and re.fullmatch(
+                r"[0-9a-fA-F]{64}", digest) else None
+            files.append(RemoteFile(repo, name, sibling.get("size"), sha, digest))
     return files
 
 
@@ -283,14 +291,33 @@ def pick_gguf(files: List[RemoteFile], quant: str,
 
 
 def sibling_shards(files: List[RemoteFile], first: RemoteFile) -> List[RemoteFile]:
-    """All shards belonging to the same split GGUF as ``first``."""
+    """All shards belonging to the same complete split GGUF as ``first``."""
     if not first.is_split:
         return [first]
     group = first.split_group
-    return sorted(
-        (f for f in files if f.is_split and f.split_group == group),
-        key=lambda f: f.filename,
-    )
+    shards = [f for f in files if f.is_split and f.split_group == group]
+    parsed = [re.fullmatch(r".+-(\d{5})-of-(\d{5})\.gguf", f.filename)
+              for f in shards]
+    if any(match is None for match in parsed):
+        raise ProvisionError(f"inconsistent split GGUF metadata for {group}")
+    totals = {int(match[2]) for match in parsed if match}
+    indices = [int(match[1]) for match in parsed if match]
+    if (len(totals) != 1 or len(indices) != len(set(indices)) or
+            set(indices) != set(range(1, next(iter(totals)) + 1)) or
+            any(f.repo != first.repo or f.revision != first.revision or
+                (f.size is not None and
+                 (not isinstance(f.size, int) or isinstance(f.size, bool) or f.size < 0))
+                for f in shards)):
+        raise ProvisionError(f"incomplete or inconsistent split GGUF {group}")
+    return sorted(shards, key=lambda f: f.filename)
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def download_file(
@@ -304,28 +331,37 @@ def download_file(
     """Download with resume. Returns the final path; skips work if already complete."""
     ensure_dir(dest.parent)
     part = dest.with_suffix(dest.suffix + ".part")
+    expected_digest = remote.sha256.lower() if remote.sha256 else None
 
-    if dest.exists() and (remote.size is None or dest.stat().st_size == remote.size):
+    if (dest.exists()
+            and (remote.size is None or dest.stat().st_size == remote.size)
+            and (expected_digest is None or _file_sha256(dest) == expected_digest)):
         if progress:
             progress(dest.stat().st_size, remote.size)
         return dest
 
     deadline = time.monotonic() + total_timeout
     attempt = 0
+    force_full = False
+    full_part = part.with_suffix(part.suffix + ".full")
     while True:
         existing = part.stat().st_size if part.exists() else 0
         if remote.size is not None and existing > remote.size:
             part.unlink()
             existing = 0
-        headers = {"Range": f"bytes={existing}-"} if existing else {}
+        full_retry = force_full
+        headers = {"Range": f"bytes={existing}-"} if existing and not full_retry else {}
+        transfer_path = full_part if full_retry else part
 
         try:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"download timed out after {total_timeout:g}s")
             req = hub_request(remote.url, headers)
             with urllib.request.urlopen(req, timeout=min(timeout, deadline - time.monotonic())) as resp:
+                if full_retry and resp.status == 206:
+                    raise ProvisionError("server returned a partial response to a full download request")
                 # A server that ignores Range restarts the file; don't append to it.
-                mode = "ab" if (existing and resp.status == 206) else "wb"
+                mode = "ab" if (existing and resp.status == 206 and not full_retry) else "wb"
                 if mode == "wb":
                     existing = 0
 
@@ -340,18 +376,26 @@ def download_file(
                                              hint=f"partial file kept at {part}; retry later")
                     range_size = int(match[2]) - existing + 1
                     range_total = None if match[3] == "*" else int(match[3])
-                    if (response_size is not None and response_size != range_size) or \
-                            (range_total is not None and int(match[2]) >= range_total) or \
+                    if ((response_size is not None and response_size != range_size) or
+                            (range_total is not None and int(match[2]) >= range_total) or
                             (total is not None and range_total is not None and
-                             total != range_total):
+                             total != range_total)):
                         raise ProvisionError("server returned inconsistent download sizes")
+                    if range_total is None and total is None:
+                        force_full = True
+                        raise OSError("server did not confirm the complete download size")
                     total = total if total is not None else range_total
                     response_size = range_size
                 if total is None and response_size is not None:
                     total = response_size + existing
 
                 downloaded = existing
-                with open(part, mode) as handle:
+                digest = hashlib.sha256() if expected_digest is not None else None
+                if digest is not None and mode == "ab":
+                    with open(transfer_path, "rb") as prefix:
+                        for chunk in iter(lambda: prefix.read(CHUNK), b""):
+                            digest.update(chunk)
+                with open(transfer_path, mode) as handle:
                     # HTTPResponse.read(size) can wait for the entire chunk
                     # while a slow peer keeps resetting the socket timeout.
                     read_chunk = getattr(resp, "read1", resp.read)
@@ -362,37 +406,56 @@ def download_file(
                         if not chunk:
                             break
                         handle.write(chunk)
+                        if digest is not None:
+                            digest.update(chunk)
                         downloaded += len(chunk)
                         if progress:
                             progress(downloaded, total)
-                if (total is not None and downloaded != total) or \
-                        (response_size is not None and downloaded - existing != response_size):
+                if (
+                        (total is not None and downloaded != total)
+                        or (response_size is not None and downloaded - existing != response_size)
+                ):
                     raise OSError(f"incomplete download: received {downloaded} bytes; "
                                   f"expected {total}")
-            os.replace(part, dest)
+            if (digest is not None and expected_digest is not None
+                    and digest.hexdigest() != expected_digest):
+                transfer_path.unlink()
+                raise ProvisionError("download SHA-256 mismatch")
+            os.replace(transfer_path, dest)
+            if full_retry and part.exists():
+                part.unlink()
             return dest
 
         except (urllib.error.URLError, OSError, http.client.HTTPException, ProvisionError, ValueError) as exc:
+            if full_retry and full_part.exists():
+                full_part.unlink()
             # The final byte may have arrived before a previous process stopped.
             # A 416 confirms the remote length; only promote an exact match.
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 416:
+            if not full_retry and isinstance(exc, urllib.error.HTTPError) and exc.code == 416:
                 match = re.fullmatch(r"bytes \*/(\d+)",
                                      exc.headers.get("Content-Range", ""))
-                if match and existing > 0 and existing == int(match[1]) and \
-                        (remote.size is None or existing == remote.size):
-                    os.replace(part, dest)
-                    if progress:
-                        progress(existing, existing)
-                    return dest
+                if (match and existing > 0 and existing == int(match[1])
+                        and (remote.size is None or existing == remote.size)):
+                    if expected_digest is not None and _file_sha256(part) != expected_digest:
+                        part.unlink()
+                        exc = ProvisionError("download SHA-256 mismatch")
+                    else:
+                        os.replace(part, dest)
+                        if progress:
+                            progress(existing, existing)
+                        return dest
             attempt += 1
             if attempt > retries or time.monotonic() >= deadline:
                 raise ProvisionError(
                     f"download of {remote.filename} failed after {retries} retries: {exc}",
                     hint=(f"the partial file is kept at {part}; "
-                          "rerun `llmsetup setup` with the same model and options to resume"),
+                          "rerun `llmsetup setup` with the same model and options to resume")
+                    if part.exists() else
+                    "rerun `llmsetup setup` with the same model and options to retry",
                 ) from None
-            invalid_partial = (isinstance(exc, ProvisionError) or
-                               (isinstance(exc, urllib.error.HTTPError) and exc.code == 416))
+            invalid_partial = (not full_retry and
+                               (isinstance(exc, ProvisionError) or
+                                (isinstance(exc, urllib.error.HTTPError) and exc.code == 416)))
             if invalid_partial and part.exists():
                 part.unlink()
             time.sleep(max(0, min(30, 2 ** attempt, deadline - time.monotonic())))

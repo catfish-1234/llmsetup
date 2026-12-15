@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 from llmsetup.download import (
     download_file,
@@ -62,21 +62,26 @@ def find_local(spec: ModelSpec, quant: str) -> Optional[Path]:
     directory = store_path(spec, quant)
     if not directory.is_dir():
         return None
-    ggufs = sorted(p for p in directory.glob("*.gguf") if not is_projector(p.name))
-    if not ggufs:
-        return None
-    # A cached first shard is not a complete model. Missing shards are fetched
-    # before launch rather than repeatedly crashing the server.
-    first = ggufs[0]
-    split = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf", first.name)
-    if split:
+    ggufs = sorted(p for p in directory.glob("*.gguf")
+                   if p.is_file() and not is_projector(p.name))
+    groups: Dict[str, List[Tuple[int, int, Path]]] = {}
+    monoliths = []
+    for candidate in ggufs:
+        split = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf", candidate.name)
+        if not split:
+            monoliths.append(candidate)
+            continue
         prefix, index, count = split.groups()
-        if int(index) != 1 or not all(
-            (directory / f"{prefix}-{i:05d}-of-{int(count):05d}.gguf").is_file()
-            for i in range(1, int(count) + 1)
+        groups.setdefault(prefix, []).append((int(index), int(count), candidate))
+    complete = []
+    for shards in groups.values():
+        count = shards[0][1]
+        if len(shards) == count and all(
+            index == expected and shard_count == count
+            for expected, (index, shard_count, _) in enumerate(shards, 1)
         ):
-            return None
-    return first
+            complete.append(shards[0][2])
+    return min((*monoliths, *complete)) if monoliths or complete else None
 
 
 def find_local_projector(spec: ModelSpec, quant: str) -> Optional[Path]:
@@ -84,7 +89,8 @@ def find_local_projector(spec: ModelSpec, quant: str) -> Optional[Path]:
     directory = store_path(spec, quant)
     if not directory.is_dir():
         return None
-    found = sorted(p for p in directory.glob("*.gguf") if is_projector(p.name))
+    found = sorted(p for p in directory.glob("*.gguf")
+                   if p.is_file() and is_projector(p.name))
     return found[0] if found else None
 
 

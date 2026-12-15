@@ -43,6 +43,17 @@ def test_direct_planning_normalizes_a_requested_display_name():
     assert plan.profile.requested_model == "chosen"
 
 
+def test_explicitly_requested_discovered_base_remains_selectable():
+    chosen = spec("discovered-base", params=3, name="Discovered Base",
+                  hf_repo="Qwen/Qwen3-Base")
+    catalog = Catalog([chosen], {"Q4_K_M": 4.85},
+                      extras={"discovered-base": {"discovered": True}})
+
+    plan = build_plan(UseCaseProfile(requested_model="discovered-base"),
+                      hardware(), catalog)
+    assert plan.best.model.id == "discovered-base"
+
+
 def test_requested_model_wins_even_when_a_faster_model_fits_better():
     catalog = catalog_of(spec(), spec("alternative", params=3))
     hw = hardware(vram_gb=8, ram_gb=64)

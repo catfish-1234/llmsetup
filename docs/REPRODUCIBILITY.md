@@ -5,7 +5,9 @@ The first resolution is saved under `$LLMSETUP_HOME/revisions/` (keyed by endpoi
 and repository); subsequent runs reuse it. GGUF shards and vision projectors use
 that same commit, and different revisions occupy separate store directories.
 Existing local files without revision metadata remain usable, but their origin
-cannot be established retroactively.
+cannot be established retroactively. Newly downloaded files with an advertised
+Hub LFS SHA-256 are checked before promotion. This detects accidental corruption,
+not publisher authenticity; cache-only files are not retroactively validated.
 
 For reproducibility on another machine, copy the revision records or set full
 40-character `gguf_revision`, `hf_revision`, and/or `mlx_revision` values in a

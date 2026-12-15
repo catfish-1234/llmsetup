@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import statistics
 import time
@@ -406,13 +407,7 @@ _WEATHER_TOOL = {
 
 
 def check_tools(ctx: CheckContext) -> CheckResult:
-    """Verify the model emits a *structured* tool call, not prose describing one.
-
-    This is where local setups most often disappoint: the model is capable, but
-    the runtime was started without its chat template (llama.cpp needs
-    ``--jinja``) or without a tool parser (vLLM), so calls come back as text and
-    every agent framework breaks.
-    """
+    """Verify the model emits a structured tool call with valid arguments."""
     name = "tool_calling"
     severity = Severity.REQUIRED if ctx.profile.needs_tools else Severity.ADVISORY
 
@@ -427,7 +422,14 @@ def check_tools(ctx: CheckContext) -> CheckResult:
             detail=(result.error + "\n" + ctx.log_tail())[:2000],
         )
 
-    if not result.tool_calls:
+    calls = result.tool_calls
+    if not isinstance(calls, list):
+        return _fail(name, severity, "the response contains malformed tool calls",
+                     sig.TOOL_CALL_MALFORMED, detail=repr(calls)[:500])
+    if not calls:
+        if not isinstance(result.text, str):
+            return _fail(name, severity, "the response contains malformed tool data",
+                         sig.TOOL_CALL_MALFORMED, detail=repr(result.text)[:500])
         text = _strip_thinking(result.text)
         mentions = "get_current_weather" in text or "tool_call" in text.lower()
         return _fail(
@@ -440,27 +442,32 @@ def check_tools(ctx: CheckContext) -> CheckResult:
             detail=f"response text: {text[:400]!r}",
         )
 
-    call = result.tool_calls[0]
-    function = call.get("function") or {}
+    call = calls[0]
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict):
+        return _fail(name, severity, "the tool call has no valid function object",
+                     sig.TOOL_CALL_MALFORMED, detail=repr(call)[:500])
     if function.get("name") != "get_current_weather":
         return _fail(name, severity,
                      f"called an unexpected function {function.get('name')!r}",
-                     sig.TOOL_CALL_MALFORMED, detail=json.dumps(call)[:500])
+                     sig.TOOL_CALL_MALFORMED, detail=repr(call)[:500])
+    raw_arguments = function.get("arguments")
     try:
-        arguments = json.loads(function.get("arguments") or "{}")
+        arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else None
     except ValueError:
+        arguments = None
+    if not isinstance(arguments, dict):
         return _fail(name, severity,
-                     "the tool call's arguments are not valid JSON",
-                     sig.TOOL_CALL_MALFORMED,
-                     detail=str(function.get("arguments"))[:500])
-    if "city" not in arguments:
+                     "the tool call's arguments are not a JSON object",
+                     sig.TOOL_CALL_MALFORMED, detail=repr(raw_arguments)[:500])
+    if not isinstance(arguments.get("city"), str):
         return _fail(name, severity,
-                     "the tool call omitted the required 'city' argument",
-                     sig.TOOL_CALL_MALFORMED, detail=json.dumps(arguments)[:300])
+                     "the tool call omitted the required string 'city' argument",
+                     sig.TOOL_CALL_MALFORMED, detail=repr(raw_arguments)[:500])
 
     return _pass(name, severity,
-                 f"emits well-formed tool calls (city={arguments.get('city')!r})",
-                 tool_name=function.get("name"), arguments=arguments)
+                 f"emits well-formed tool calls (city={arguments['city']!r})",
+                 tool_name=function["name"], arguments=arguments)
 
 
 # --------------------------------------------------------------------------- #
@@ -487,8 +494,6 @@ def check_json(ctx: CheckContext) -> CheckResult:
         "Igbo, English and French.' Reply with only the JSON object."
     )
 
-    # Prefer constrained decoding, which makes valid JSON a guarantee rather
-    # than a hope. Fall back to plain prompting if the server rejects it.
     formats: List[Optional[dict]] = [
         {"type": "json_schema",
          "json_schema": {"name": "person", "schema": _JSON_SCHEMA, "strict": True}},
@@ -509,17 +514,30 @@ def check_json(ctx: CheckContext) -> CheckResult:
                          sig.classify(result.error) or sig.UNKNOWN_ERROR,
                          detail=result.error[:1000])
 
+        if not isinstance(result.text, str):
+            last_error = f"expected text, got {type(result.text).__name__}"
+            continue
         parsed, raw = _extract_json(_strip_thinking(result.text))
         if parsed is None:
             last_error = f"unparseable output: {raw[:300]}"
             continue
-
+        if not isinstance(parsed, dict):
+            last_error = f"expected a JSON object, got {type(parsed).__name__}"
+            continue
         missing = [key for key in _JSON_SCHEMA["required"] if key not in parsed]
         if missing:
             last_error = f"missing keys {missing} in {raw[:200]}"
             continue
-        if not isinstance(parsed.get("age"), int):
-            last_error = f"'age' is {type(parsed.get('age')).__name__}, not an integer"
+        invalid = []
+        if not isinstance(parsed["name"], str):
+            invalid.append("'name' must be a string")
+        if type(parsed["age"]) is not int:
+            invalid.append("'age' must be an integer")
+        if (not isinstance(parsed["languages"], list)
+                or any(not isinstance(language, str) for language in parsed["languages"])):
+            invalid.append("'languages' must be an array of strings")
+        if invalid:
+            last_error = f"{', '.join(invalid)} in {raw[:200]}"
             continue
 
         mode = (response_format or {}).get("type", "prompt-only")
@@ -558,31 +576,41 @@ def _extract_json(text: str):
 
 
 def check_embeddings(ctx: CheckContext) -> CheckResult:
-    """Embeddings must be *useful*, not merely present.
-
-    A server can return vectors that are all near-identical (a broken pooling
-    configuration), which passes a naive "did I get a vector" check and then
-    silently ruins retrieval. So this compares a related and an unrelated pair.
-    """
+    """Check vector shape and that related text ranks closer than unrelated text."""
     name = "embeddings"
     severity = Severity.REQUIRED if ctx.profile.needs_embeddings else Severity.ADVISORY
-
     texts = [
         "How do I reset my password?",
         "What is the procedure for recovering a forgotten login?",
         "The migratory patterns of arctic terns span both poles.",
     ]
     result = ctx.client.embed(texts)
-    if not result.get("ok"):
+    if not isinstance(result, dict) or not result.get("ok"):
+        error = result.get("error", "") if isinstance(result, dict) else ""
         return _fail(name, severity, "the endpoint did not return embeddings",
-                     sig.classify(str(result.get("error", ""))) or sig.EMBEDDINGS_UNSUPPORTED,
-                     detail=str(result.get("error", ""))[:1000])
+                     sig.classify(str(error)) or sig.EMBEDDINGS_UNSUPPORTED,
+                     detail=str(error)[:1000])
 
-    vectors = result["vectors"]
-    if len(vectors) != 3:
-        return _fail(name, severity,
-                     f"asked for 3 embeddings, got {len(vectors)}",
+    vectors = result.get("vectors")
+    if (not isinstance(vectors, list) or len(vectors) != len(texts)
+            or not vectors or not isinstance(vectors[0], list) or not vectors[0]):
+        count = len(vectors) if isinstance(vectors, list) else "malformed"
+        return _fail(name, severity, f"asked for 3 embeddings, got {count}",
                      sig.EMBEDDINGS_UNSUPPORTED)
+    dimension = len(vectors[0])
+    if any(not isinstance(vector, list) or len(vector) != dimension
+           or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                  or not math.isfinite(value) for value in vector)
+           or not any(value != 0 for value in vector)
+           for vector in vectors):
+        return _fail(name, severity, "the endpoint returned malformed embedding vectors",
+                     sig.EMBEDDINGS_UNSUPPORTED,
+                     detail="vectors must have equal dimensions, contain finite numbers, and be nonzero")
+    if type(result.get("dim")) is not int or result["dim"] != dimension:
+        return _fail(name, severity,
+                     "the endpoint reported an inconsistent embedding dimension",
+                     sig.EMBEDDINGS_UNSUPPORTED,
+                     detail=f"reported {result.get('dim')!r}, vector length {dimension}")
 
     related = _cosine(vectors[0], vectors[1])
     unrelated = _cosine(vectors[0], vectors[2])
@@ -596,19 +624,18 @@ def check_embeddings(ctx: CheckContext) -> CheckResult:
             detail="this usually means the wrong pooling type or a non-embedding model",
         )
     return _pass(name, severity,
-                 f"{result['dim']}-dimensional embeddings separate meaning correctly "
+                 f"{dimension}-dimensional embeddings separate meaning correctly "
                  f"(related {related:.3f} vs unrelated {unrelated:.3f})",
-                 dim=result["dim"], related=round(related, 4),
+                 dim=dimension, related=round(related, 4),
                  unrelated=round(unrelated, 4))
 
 
 def _cosine(a: List[float], b: List[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
-    na = sum(x * x for x in a) ** 0.5
-    nb = sum(y * y for y in b) ** 0.5
-    return dot / (na * nb) if na and nb else 0.0
+    na = math.hypot(*a)
+    nb = math.hypot(*b)
+    return sum((x / na) * (y / nb) for x, y in zip(a, b)) if na and nb else 0.0
 
 
 # --------------------------------------------------------------------------- #

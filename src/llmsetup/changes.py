@@ -21,6 +21,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -101,6 +103,12 @@ def _unchanged(path: Path, recorded: Optional[Dict[str, Any]]) -> bool:
 
 
 def record(kind: str, target: str, **details: Any) -> Dict[str, Any]:
+    if kind in ("created", "created_dir", "modified", "moved_aside") and details.get("path"):
+        details["path"] = str(Path(details["path"]).absolute())
+        if details.get("backup"):
+            details["backup"] = str(Path(details["backup"]).absolute())
+        if "parent_resolved" not in details:
+            details["parent_resolved"] = str(Path(details["path"]).parent.resolve())
     run_info = _active_run()
     entry = {"change": uuid.uuid4().hex[:12], "run": run_info["id"], "command": run_info["command"],
              "at": _now(), "kind": kind, "target": target, **details}
@@ -130,10 +138,14 @@ def backup_before_edit(path: Path) -> Optional[Path]:
     return destination
 
 
-def modified(target: str, path: Path, backup: Optional[Path]) -> Dict[str, Any]:
+def modified(target: str, path: Path, backup: Optional[Path], *,
+             owned_hashes: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """A file llmsetup rewrote; ``backup`` is its prior content, or None if it did not exist."""
-    return record("modified", target, path=str(path), backup=str(backup) if backup else None,
-                  fingerprint=fingerprint(path))
+    details = {"path": str(path), "backup": str(backup) if backup else None,
+               "fingerprint": fingerprint(path)}
+    if owned_hashes is not None:
+        details["owned_hashes"] = owned_hashes
+    return record("modified", target, **details)
 
 
 def moved_aside(original: Path, backup: Path) -> Dict[str, Any]:
@@ -200,6 +212,42 @@ def runs(items: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
 # --------------------------------------------------------------------------- #
 
 
+def _present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def path_identity(path: Path, parent_resolved: Optional[str] = None) -> Path:
+    """Identify a path by its resolved parent and literal leaf name."""
+    parent = Path(parent_resolved) if parent_resolved is not None else path.absolute().parent.resolve()
+    return parent / path.name
+
+
+def _safe_parent(path: Path, recorded: Optional[str] = None) -> bool:
+    """Reject paths whose parent differs from the directory recorded when changed."""
+    parent = path.absolute().parent
+    try:
+        if recorded is not None:
+            return parent.resolve() == Path(recorded)
+        resolved = parent.resolve()
+    except OSError:
+        return False
+    # Old journal entries cannot prove which symlinked parent was originally used.
+    if resolved != parent:
+        return False
+    while parent != parent.parent:
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            return False
+        parent = parent.parent
+    return True
+
+
+def _regular_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def _remove(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -218,8 +266,14 @@ def undo_change(change: Dict[str, Any], force: bool = False, dry_run: bool = Fal
         return {**result, "status": status, "note": note}
 
     if kind == "created" and path is not None:
-        if not (path.exists() or path.is_symlink()):
+        if not _present(path):
             return done("already", f"{path} is already gone")
+        if path.is_dir() and not path.is_symlink():
+            return done("kept", f"{path} is now a folder, so it was left in place")
+        if not path.is_symlink() and not _regular_file(path):
+            return done("kept", f"{path} is no longer a regular file, so it was left in place")
+        if not _safe_parent(path, change.get("parent_resolved")):
+            return done("kept", f"the path to {path} changed, so it was left in place")
         if not force and not _unchanged(path, change.get("fingerprint")):
             return done("kept", f"{path} changed since llmsetup created it, so it was left in place")
         if not dry_run:
@@ -227,8 +281,12 @@ def undo_change(change: Dict[str, Any], force: bool = False, dry_run: bool = Fal
         return done("undone", f"removed {path}")
 
     if kind == "created_dir" and path is not None:
-        if not path.is_dir():
+        if not path.exists() and not path.is_symlink():
             return done("already", f"{path} is already gone")
+        if path.is_symlink() or not path.is_dir():
+            return done("kept", f"{path} is no longer a folder, so it was left in place")
+        if not _safe_parent(path, change.get("parent_resolved")):
+            return done("kept", f"the path to {path} changed, so it was left in place")
         if any(path.iterdir()):
             return done("kept", f"{path} is not empty, so it was left in place")
         if not dry_run:
@@ -237,27 +295,51 @@ def undo_change(change: Dict[str, Any], force: bool = False, dry_run: bool = Fal
 
     if kind == "modified" and path is not None:
         backup = Path(change["backup"]) if change.get("backup") else None
-        if not force and path.exists() and not _unchanged(path, change.get("fingerprint")):
+        if not force and _present(path) and not _unchanged(path, change.get("fingerprint")):
             where = f"; the original is kept at {backup}" if backup else ""
             return done("kept", f"{path} was edited after llmsetup wrote it, so it was left alone{where}")
         if backup is not None:
-            if not backup.exists():
+            if not _present(backup):
                 return done("failed", f"the backup of {path} ({backup}) is missing")
+            if backup.is_symlink() or not _regular_file(backup):
+                return done("failed", f"the backup of {path} ({backup}) is not a regular file")
+            if _present(path) and not _regular_file(path):
+                return done("kept", f"{path} is no longer a regular file, so it was left in place")
+            if not _safe_parent(path, change.get("parent_resolved")):
+                return done("kept", f"the path to {path} changed, so it was left in place")
             if not dry_run:
-                shutil.copy2(backup, path)
+                fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+                os.close(fd)
+                temporary_path = Path(temporary)
+                try:
+                    shutil.copy2(backup, temporary_path)
+                    os.replace(temporary_path, path)
+                finally:
+                    if _present(temporary_path):
+                        temporary_path.unlink()
             return done("undone", f"restored {path} as it was before llmsetup edited it")
-        if not path.exists():
+        if not _present(path):
             return done("already", f"{path} is already gone")
+        if path.is_dir() and not path.is_symlink():
+            return done("kept", f"{path} is now a folder, so it was left in place")
+        if not path.is_symlink() and not _regular_file(path):
+            return done("kept", f"{path} is no longer a regular file, so it was left in place")
+        if not _safe_parent(path, change.get("parent_resolved")):
+            return done("kept", f"the path to {path} changed, so it was left in place")
         if not dry_run:
             _remove(path)
-        return done("undone", f"removed {path}, which llmsetup had created")
+        return done("undone", f"removed {path}")
 
     if kind == "moved_aside" and path is not None:
         backup = Path(change["backup"])
-        if not backup.exists():
+        if not _present(backup):
             return done("already", f"{backup} is no longer there to restore")
-        if path.exists() or path.is_symlink():
+        if backup.is_symlink() or not _regular_file(backup):
+            return done("failed", f"the backup {backup} is not a regular file")
+        if _present(path):
             return done("kept", f"something is at {path} again, so {backup} was left where it is")
+        if not _safe_parent(path, change.get("parent_resolved")):
+            return done("kept", f"the path to {path} changed, so {backup} was left where it is")
         if not dry_run:
             backup.rename(path)
         return done("undone", f"put {path} back")
@@ -293,9 +375,28 @@ def undo(changes: List[Dict[str, Any]], force: bool = False, dry_run: bool = Fal
          ollama_rm: Optional[Callable[[str], bool]] = None) -> List[Dict[str, Any]]:
     """Reverse ``changes`` newest first, and journal each one that no longer needs undoing."""
     results = []
+    blocked_paths: List[Path] = []
     for change in reversed(changes):
-        outcome = undo_change(change, force=force, dry_run=dry_run, ollama_rm=ollama_rm)
+        action_path = Path(change["path"]) if change.get("path") else None
+        action_identity = (path_identity(action_path, change.get("parent_resolved"))
+                           if action_path is not None else None)
+        deferred = action_identity is not None and any(
+            action_identity == blocked
+            or (change["kind"] == "created_dir" and blocked.is_relative_to(action_identity))
+            for blocked in blocked_paths
+        )
+        if deferred:
+            outcome = {"change": change["change"], "target": change["target"], "kind": change["kind"],
+                       "status": "kept", "note": f"deferred because a newer change to {action_path} is still pending"}
+        else:
+            try:
+                outcome = undo_change(change, force=force, dry_run=dry_run, ollama_rm=ollama_rm)
+            except OSError as exc:
+                outcome = {"change": change["change"], "target": change["target"], "kind": change["kind"],
+                           "status": "failed", "note": f"could not undo change: {exc}"}
         results.append(outcome)
+        if outcome["status"] in ("failed", "kept") and action_identity is not None:
+            blocked_paths.append(action_identity)
         if not dry_run and outcome["status"] in ("undone", "already", "manual"):
             record("undone", change["target"], of=change["change"])
     return results

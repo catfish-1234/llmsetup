@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -68,6 +69,8 @@ def test_a_config_llmsetup_created_is_removed_and_an_edited_one_kept(tmp_path):
     with changes.run("connect"):
         fresh.write_text("model: x\n")
         changes.modified("aider", fresh, None)
+    assert changes.undo(_pending(), dry_run=True)[0]["status"] == "undone"
+    assert fresh.exists() and len(_pending()) == 1
     assert changes.undo(_pending())[0]["status"] == "undone"
     assert not fresh.exists()
 
@@ -118,6 +121,211 @@ def test_a_dry_run_changes_nothing(tmp_path):
         changes.created("jan", target)
     assert changes.undo(_pending(), dry_run=True)[0]["status"] == "undone"
     assert target.exists() and len(_pending()) == 1
+
+
+def test_modified_file_restores_through_unchanged_symlinked_parent(tmp_path):
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    parent_link = tmp_path / "linked"
+    try:
+        parent_link.symlink_to(actual, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+    target = parent_link / "config.json"
+    target.write_text("updated")
+    backup = tmp_path / "backup"
+    backup.write_text("before")
+    with changes.run("connect"):
+        changes.modified("tool", target, backup)
+
+    assert changes.undo(_pending(), force=True)[0]["status"] == "undone"
+    assert target.read_text() == "before"
+
+
+def test_undo_does_not_follow_a_replaced_parent_symlink(tmp_path):
+    original = tmp_path / "original"
+    original.mkdir()
+    target = original / "config.json"
+    target.write_text("llmsetup")
+    with changes.run("connect"):
+        backup = changes.backup_before_edit(target)
+        target.write_text("updated")
+        changes.modified("tool", target, backup)
+
+    moved = tmp_path / "moved"
+    original.rename(moved)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        target.parent.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+    result = changes.undo(_pending(), force=True)[0]
+    assert result["status"] == "kept"
+    assert not (outside / "config.json").exists()
+    assert backup.read_text() == "llmsetup"
+
+
+def test_undo_keeps_type_replacements_even_with_force(tmp_path):
+    created_file = tmp_path / "created-file"
+    created_file.write_text("llmsetup file")
+    with changes.run("setup"):
+        changes.created("tool", created_file)
+    created_file.unlink()
+    created_file.mkdir()
+    assert changes.undo(_pending(), force=True)[0]["status"] == "kept"
+    assert created_file.is_dir()
+
+    created_folder = tmp_path / "created-folder"
+    created_folder.mkdir()
+    with changes.run("setup"):
+        changes.created_dir("tool", created_folder)
+    created_folder.rmdir()
+    created_folder.write_text("user file")
+    assert changes.undo(_pending(), force=True)[0]["status"] == "kept"
+    assert created_folder.read_text() == "user file"
+
+
+def test_modified_file_replaced_by_directory_is_kept_even_with_force(tmp_path):
+    target = tmp_path / "config.json"
+    target.write_text("before")
+    with changes.run("connect"):
+        backup = changes.backup_before_edit(target)
+        target.write_text("after")
+        changes.modified("tool", target, backup)
+
+    target.unlink()
+    target.mkdir()
+    assert changes.undo(_pending(), force=True)[0]["status"] == "kept"
+    assert target.is_dir() and backup.read_text() == "before"
+
+
+def test_modified_backup_dry_run_preserves_both_files(tmp_path):
+    target = tmp_path / "config.json"
+    target.write_text("after")
+    backup = tmp_path / "backup"
+    backup.write_text("before")
+    with changes.run("connect"):
+        changes.modified("tool", target, backup)
+
+    assert changes.undo(_pending(), dry_run=True)[0]["status"] == "undone"
+    assert target.read_text() == "after" and backup.read_text() == "before"
+
+
+def test_failed_restore_stays_pending_and_does_not_stop_other_undo(tmp_path, monkeypatch):
+    damaged, independent = tmp_path / "damaged", tmp_path / "independent"
+    damaged.write_text("updated")
+    backup = tmp_path / "backup"
+    backup.write_text("original")
+    with changes.run("connect"):
+        independent.write_text("llmsetup")
+        changes.created("tool", independent)
+        changes.modified("tool", damaged, backup)
+
+    copy2 = changes.shutil.copy2
+
+    def fail_restore(source, destination, *args, **kwargs):
+        if Path(source) == backup:
+            raise OSError("simulated restore failure")
+        return copy2(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(changes.shutil, "copy2", fail_restore)
+    results = changes.undo(_pending())
+    assert [result["status"] for result in results] == ["failed", "undone"]
+    assert not independent.exists()
+    pending = changes.pending_changes()
+    assert [change["path"] for change in pending] == [str(damaged)]
+    assert damaged.read_text() == "updated" and backup.read_text() == "original"
+
+
+def test_failed_restore_defers_older_same_path_and_parent_but_not_unrelated(tmp_path, monkeypatch):
+    parent = tmp_path / "models"
+    parent.mkdir()
+    goose = parent / "config.json"
+    backup = tmp_path / "backup"
+    independent = tmp_path / "independent"
+    with changes.run("setup"):
+        changes.created_dir("tool", parent)
+        goose.write_bytes(b"new Goose config")
+        changes.modified("goose", goose, None)
+        backup.write_bytes(goose.read_bytes())
+        goose.unlink()
+        independent.write_text("created")
+        changes.created("tool", independent)
+        changes.record("modified", "goose", path=str(goose), backup=str(backup), fingerprint=None)
+
+    copy2 = changes.shutil.copy2
+
+    def fail_restore(source, destination, *args, **kwargs):
+        if Path(source) == backup:
+            raise OSError("simulated restore failure")
+        return copy2(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(changes.shutil, "copy2", fail_restore)
+    results = changes.undo(_pending())
+    assert [item["status"] for item in results] == ["failed", "undone", "kept", "kept"]
+    pending_paths = [item.get("path") for item in changes.pending_changes()]
+    assert pending_paths == [str(parent), str(goose), str(goose)]
+    assert not independent.exists() and not goose.exists() and backup.read_bytes() == b"new Goose config"
+    monkeypatch.setattr(changes.shutil, "copy2", copy2)
+    assert all(item["status"] in ("undone", "already") for item in changes.undo(_pending()))
+    assert not goose.exists() and not parent.exists()
+    assert changes.pending_changes() == []
+
+
+def test_failed_restore_defers_older_aliased_path_and_retry_finishes(tmp_path, monkeypatch):
+    actual = tmp_path / "models"
+    actual.mkdir()
+    alias = tmp_path / "linked"
+    try:
+        alias.symlink_to(actual, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+
+    original = actual / "config.json"
+    original.write_text("original")
+    independent = tmp_path / "independent"
+    independent.write_text("created")
+    with changes.run("setup"):
+        changes.created("tool", original)
+        changes.created("tool", independent)
+        backup = changes.backup_before_edit(alias / original.name)
+        (alias / original.name).write_text("updated")
+        changes.modified("tool", alias / original.name, backup)
+
+    copy2 = changes.shutil.copy2
+
+    def fail_restore(source, destination, *args, **kwargs):
+        if Path(source) == backup:
+            raise OSError("simulated restore failure")
+        return copy2(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(changes.shutil, "copy2", fail_restore)
+    results = changes.undo(_pending())
+    assert [result["status"] for result in results] == ["failed", "undone", "kept"]
+    assert not independent.exists()
+    assert original.read_text() == "updated" and backup.read_text() == "original"
+    assert [change["path"] for change in changes.pending_changes()] == [str(original), str(alias / original.name)]
+
+    monkeypatch.setattr(changes.shutil, "copy2", copy2)
+    results = changes.undo(_pending())
+    assert [result["status"] for result in results] == ["undone", "undone"]
+    assert not original.exists() and changes.pending_changes() == []
+
+
+def test_moved_aside_symlink_backup_is_rejected(tmp_path):
+    target = tmp_path / "original"
+    aside = tmp_path / "aside"
+    try:
+        aside.symlink_to(tmp_path / "missing")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+    with changes.run("export"):
+        changes.moved_aside(target, aside)
+    assert changes.undo(_pending())[0]["status"] == "failed"
+    assert not target.exists() and not target.is_symlink()
+    assert aside.is_symlink()
+
 
 
 def test_jan_registration_is_fully_undone(tmp_path, monkeypatch, catalog):

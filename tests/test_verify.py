@@ -221,6 +221,21 @@ class TestToolCheck:
             ok=True, tool_calls=self._call(args="{}"))), catalog)
         assert check_tools(ctx).failure_signature == sig.TOOL_CALL_MALFORMED
 
+    @pytest.mark.parametrize("calls", [
+        [{"function": {"name": "get_current_weather", "arguments": '{"city": 7}'}}],
+        [{"function": {"name": "get_current_weather", "arguments": '{"city": null}'}}],
+        [None],
+        [{"function": []}],
+        [{"function": {"name": "get_current_weather", "arguments": "[]"}}],
+        {"function": {"name": "get_current_weather", "arguments": '{"city": "Tokyo"}'}},
+        [{"function": {"name": "get_current_weather", "arguments": {"city": "Tokyo"}}}],
+    ])
+    def test_malformed_tool_payloads_are_classified(self, catalog, calls):
+        result = check_tools(context(
+            FakeClient(chat=ChatResult(ok=True, tool_calls=calls)), catalog))
+        assert result.status is CheckStatus.FAIL
+        assert result.failure_signature == sig.TOOL_CALL_MALFORMED
+
     def test_severity_follows_whether_the_user_asked_for_tools(self, catalog):
         failing = ChatResult(ok=True, text="sunny")
         required = check_tools(context(
@@ -254,6 +269,20 @@ class TestJsonCheck:
         assert check_json(ctx).failure_signature == sig.JSON_INVALID
 
 
+    @pytest.mark.parametrize("payload", [
+        {"name": "A", "age": True, "languages": ["x"]},
+        {"name": 7, "age": 3, "languages": ["x"]},
+        {"name": "A", "age": 3, "languages": ["x", 7]},
+        [],
+        None,
+    ])
+    def test_rejects_invalid_json_schema_types_and_non_objects(self, catalog, payload):
+        ctx = context(FakeClient(chat=ChatResult(
+            ok=True, text=json.dumps(payload))), catalog)
+        result = check_json(ctx)
+        assert result.status is CheckStatus.FAIL
+        assert result.failure_signature == sig.JSON_INVALID
+
 class TestEmbeddingCheck:
     def test_passes_when_related_text_is_closer_than_unrelated(self, catalog):
         vectors = [[1.0, 0.0, 0.0], [0.9, 0.1, 0.0], [0.0, 0.0, 1.0]]
@@ -275,6 +304,30 @@ class TestEmbeddingCheck:
         ctx = context(FakeClient(embed={"ok": False, "error": "embeddings are not supported"}),
                       catalog, model="bge-m3")
         assert check_embeddings(ctx).failure_signature == sig.EMBEDDINGS_UNSUPPORTED
+
+    def test_malformed_embeddings_fail_a_required_check(self, catalog):
+        profile = UseCaseProfile(tasks=[Task.RAG], needs_embeddings=True)
+        ctx = context(FakeClient(embed={"ok": True, "vectors": [[1.0], [1.0], [1.0]]}),
+                      catalog, profile, model="bge-m3")
+        result = check_embeddings(ctx)
+        assert result.blocking
+        assert result.failure_signature == sig.EMBEDDINGS_UNSUPPORTED
+
+
+    @pytest.mark.parametrize("vectors,dim", [
+        ([[1.0, 0.0], [0.9], [0.0, 1.0]], 2),
+        ([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0]], 3),
+        ([[1.0, 0.0], [0.9, True], [0.0, 1.0]], 2),
+        ([[1.0, 0.0], [float("nan"), 0.1], [0.0, 1.0]], 2),
+        ([[1.0, 0.0], [0.9, float("inf")], [0.0, 1.0]], 2),
+        ([[1.0, 0.0], [0.0, 0.0], [-1.0, 0.0]], 2),
+    ])
+    def test_malformed_vectors_are_classified_as_failures(self, catalog, vectors, dim):
+        result = check_embeddings(context(
+            FakeClient(embed={"ok": True, "vectors": vectors, "dim": dim}),
+            catalog, model="bge-m3"))
+        assert result.status is CheckStatus.FAIL
+        assert result.failure_signature == sig.EMBEDDINGS_UNSUPPORTED
 
 
 class TestHelpers:
