@@ -154,8 +154,8 @@ QUESTIONS: List[Question] = [
     Question(
         key="requested_model", prompt="Do you have a specific model in mind?",
         kind="text", default="",
-        why="Enter a catalog model ID or name to review its hardware fit and task "
-            "tradeoffs. Leave blank for an automatic recommendation.",
+        why="Enter a model ID or name, or search by family, task, or capability. "
+            "Leave blank for an automatic recommendation.",
     ),
 ]
 

@@ -39,9 +39,9 @@ classifiers = [
   "Topic :: Software Development",
   "Topic :: Utilities",
 ]
-# Deliberately near-zero dependency: this tool runs on whatever machine the user
-# already has. PyYAML is the only runtime dep (human-editable model catalog).
-dependencies = ["PyYAML>=6.0"]
+# Only the interactive terminal imports prompt-toolkit. It handles native Windows
+# input, Unix terminals, paste, resize and restoring the screen on exit.
+dependencies = ["PyYAML>=6.0", "prompt-toolkit>=3.0.52,<4"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "pytest-cov>=4", "ruff==0.17.6"]

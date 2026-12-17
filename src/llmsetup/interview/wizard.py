@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, TextIO
 import yaml
 
 from llmsetup.catalog.catalog import Catalog
+from llmsetup.catalog.search import search_models
 from llmsetup.interview.questions import QUESTIONS, Option, Question, infer_flags
 from llmsetup.types import Candidate, Client, HardwareProfile, Priority, Task, UseCaseProfile
 from llmsetup.util.errors import LlmsetupError
@@ -80,12 +81,23 @@ def review_model_choice(profile: UseCaseProfile, hardware: HardwareProfile,
         except LlmsetupError as exc:
             if not interactive:
                 raise
-            emit(str(exc))
-            emit("Enter a catalog model ID or name, or leave blank for automatic selection.")
-            name = _ask_text(Question(
-                "requested_model", "", "text", default="",
-            ), emit, reader)
-            profile = replace(profile, requested_model=name or None)
+            emit(_safe_terminal_text(str(exc)))
+            matches = search_models(catalog.models, profile.requested_model)[:5]
+            if matches:
+                emit("Matching models:")
+                _render_options(
+                    [Option(model.id, _safe_terminal_text(model.id)) for model in matches],
+                    console, emit,
+                )
+            emit(("Choose a number, enter a name to refine" if matches else "Enter another model name")
+                 + ", or leave blank for automatic selection.")
+            raw = _read(reader, emit, "  Model: ")
+            if not raw:
+                profile = replace(profile, requested_model=None)
+            elif raw.isdigit() and 1 <= int(raw) <= len(matches):
+                profile = replace(profile, requested_model=matches[int(raw) - 1].id)
+            else:
+                profile = replace(profile, requested_model=raw)
             continue
 
         profile = replace(profile, requested_model=assessment.selected_model.id)
@@ -116,6 +128,11 @@ def review_model_choice(profile: UseCaseProfile, hardware: HardwareProfile,
             return profile
         profile = replace(profile, requested_model=None if choice == "auto" else choice)
     return profile
+
+
+def _safe_terminal_text(value: str) -> str:
+    """Keep catalog and user-controlled text from emitting terminal controls."""
+    return "".join(character for character in value if character.isprintable())
 
 
 def _ask(question: Question, console: Console, emit, reader) -> Any:

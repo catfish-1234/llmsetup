@@ -9,7 +9,8 @@
 
 ```bash
 pip install llmsetup
-llmsetup setup                    # finds your hardware, picks and tunes a model, starts it, proves it works
+llmsetup                          # type to search, compare hardware fit, review before downloading
+llmsetup setup                    # prefer a guided interview? let it choose and verify a model
 llmsetup connect claude-code      # or opencode, aider, cline, continue, zed, goose, ...
 llmsetup undo                     # put back everything it changed
 ```
@@ -49,7 +50,8 @@ Apache-2.0. Formerly llmfit, renamed to avoid confusion with the unrelated
 ## Install
 
 Use Python 3.9 or newer, preferably a version that still receives security
-updates. PyYAML is the only runtime Python dependency.
+updates. Installation includes PyYAML for the catalog and prompt-toolkit for
+keyboard input, resizing and screen handling on Windows, macOS and Linux.
 
 ```bash
 python -m pip install llmsetup
@@ -78,6 +80,53 @@ including llama.cpp on CPU. It can install a pinned, checksum-verified llama.cpp
 build in its own data directory. Windows x86-64 machines with a detected GPU
 get the Vulkan build; CPU-only machines get the CPU build. CPU fallback is
 available when GPU attempts fail. It does not need administrator access.
+
+## Find a model in the terminal
+
+Run `llmsetup` in a terminal. Start typing `qwen 8b`, `coding tools`, a
+publisher or part of a model name. No model tag required. The first picks
+come from the planner for this machine. Move with **↑ / ↓** to see a
+model's estimated memory, speed, engine, weight precision and usable context.
+**Enter** opens a review, not a download.
+
+| Key | What it does |
+| --- | --- |
+| `Ctrl+P` | Pin the current fit, then move to compare another model. |
+| `Ctrl+T` | Change task, context, priority, runtime, library or app registration with **← / →**. |
+| `Tab` / `Shift+Tab` | Switch between Models, Hugging Face, Settings and Actions. |
+| `Ctrl+K` | Type to find an action: inspect hardware, start a verified model and chat, connect an app, read logs or preview undo. |
+| `Ctrl+U` / `Ctrl+R` | Clear the search / rescan hardware and models. |
+| `?` / `Esc` | Show shortcuts / go back, clear the search or exit. |
+
+On the review screen **← / →** cycles available GGUF precisions. **P**
+prints the command (PowerShell 7.3+ on Windows) and exits without running it.
+**Ctrl+Y** starts setup and verification. Registration with other apps is off by default in this
+browser. After a successful setup, return to Actions to use the model.
+Starting a background server keeps it running after chat exits.
+
+Browsing the local catalog does not fetch models or change your setup.
+On the Hugging Face tab, **Enter** sends your search to the Hub. Press
+**Enter** on a result to fetch its metadata for review. Only a confirmed
+setup adds that repo to your catalog. Exported Hub commands include
+`--revision` with the reviewed commit SHA and `--base-revision` when the
+fit used the base model's metadata. `tui --offline` hides online lookup;
+like `setup --offline`, it **does not** prohibit weight downloads. Choose
+**Settings → Library → Cached GGUFs** for retained weights only. An engine
+may still need to be installed.
+
+```bash
+llmsetup tui qwen 8b --task coding   # open the browser with a search and goal
+llmsetup search coding tools        # list local matches without opening the UI
+llmsetup search qwen --limit 5 --json
+llmsetup search --cached-only       # shared GGUF store, not every engine's private cache
+llmsetup search gemma 4b --hub      # online search, no weights downloaded
+```
+
+For scripts, `search --json` returns an array, including `[]` for no matches.
+Use the returned `id` or `hf:owner/repo` with `setup --model`; noninteractive
+runs never guess which partial name you meant. With redirected input or
+output, bare `llmsetup` prints help instead of opening a terminal screen.
+`llmsetup ui` still opens the local web interface.
 
 ## Quickstart
 
@@ -120,7 +169,8 @@ sets the desired context in tokens; setup can shorten it to fit memory.
 Without an explicit context, coding and agent profiles aim for 32K with a
 16K floor, and warn if memory forces them below that floor.
 `--yes` skips goal questions. A dry run writes a local report but runs no
-verification, so it cannot tell you whether a model works on your hardware.
+verification and keeps any previous verified launch available for `start`
+and `chat`.
 Use `llmsetup detect` to inspect the scan, or `llmsetup runtimes` to inspect
 runtime availability. Neither command installs anything.
 

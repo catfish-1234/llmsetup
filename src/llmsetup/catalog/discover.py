@@ -233,7 +233,8 @@ def architecture_from_config(config: Dict[str, Any]) -> Optional[Dict[str, Any]]
     inference time.
     """
     # Multimodal configs nest the language model one level down.
-    text = config.get("text_config") or config.get("language_config") or config
+    text = next((config[key] for key in ("text_config", "language_config")
+                 if isinstance(config.get(key), dict) and config[key]), config)
 
     layers = _first_int(text, ("num_hidden_layers", "n_layer", "num_layers",
                                "n_layers", "block_count"))
@@ -280,7 +281,7 @@ def _first_int(mapping: Dict[str, Any], keys: Sequence[str]) -> Optional[int]:
         value = mapping.get(key)
         if isinstance(value, bool):
             continue
-        if isinstance(value, (int, float)) and value > 0:
+        if isinstance(value, (int, float)) and 0 < value < 2**63 and int(value) == value:
             return int(value)
     return None
 
@@ -292,8 +293,9 @@ def params_from_metadata(item: Dict[str, Any], repo: str) -> Optional[float]:
     back to the size in the model name (``-8B``, ``-30B-A3B``), which is what
     publishers reliably encode.
     """
-    total = ((item.get("safetensors") or {}).get("total"))
-    if isinstance(total, (int, float)) and total > 1e8:
+    safetensors = item.get("safetensors")
+    total = safetensors.get("total") if isinstance(safetensors, dict) else None
+    if isinstance(total, (int, float)) and 1e8 < total < 2**63:
         return float(total) / 1e9
 
     match = re.search(r"[-_](\d+(?:\.\d+)?)\s*[bB](?![a-zA-Z])", repo)
