@@ -3,6 +3,8 @@
 Subcommands mirror the pipeline stages, so any one of them can be run and
 inspected on its own:
 
+    llmsetup             browse models and manage a setup in the terminal
+    llmsetup search      find model IDs by partial name, task or capability
     llmsetup setup       the whole thing
     llmsetup detect      what hardware do I have?
     llmsetup plan        what would you pick, and why?
@@ -21,8 +23,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -58,15 +61,25 @@ def _positive_int(value: str) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    return _execute(argv)
+
+
+def _execute(argv: Optional[List[str]], reviewed=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if reviewed is not None:
+        args.reviewed = reviewed
     from llmsetup.util.http import install_credential_safe_redirects
 
     install_credential_safe_redirects()
     console = Console(quiet=getattr(args, "quiet", False),
                       verbose=getattr(args, "verbose", False))
 
+    if args.command is None and _interactive_terminal():
+        args = parser.parse_args(["tui"])
+
     handler = {
+        "tui": cmd_tui, "search": cmd_search,
         "setup": cmd_setup, "detect": cmd_detect, "plan": cmd_plan,
         "verify": cmd_verify, "doctor": cmd_doctor, "export": cmd_export,
         "catalog": cmd_catalog, "runtimes": cmd_runtimes, "ui": cmd_ui,
@@ -114,7 +127,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="llmsetup",
-        description="Pick, tune, verify and register a local open-weight LLM.",
+        description="Pick, tune, verify and register a local open-weight LLM. "
+                    "Run llmsetup without arguments in a terminal to browse models.",
     )
     parser.add_argument("--version", action="version", version=f"llmsetup {VERSION}")
     sub = parser.add_subparsers(dest="command")
@@ -161,12 +175,27 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--yes", action="store_true",
                        help="accept all defaults instead of asking")
 
+    p_tui = sub.add_parser("tui", help="browse, compare and set up models in the terminal")
+    p_tui.add_argument("query", nargs="*", help="start with a model name, task or capability")
+    p_tui.add_argument("--task", default="chat", help="initial use case, e.g. coding, agent, vision")
+    p_tui.add_argument("--offline", action="store_true", help="disable Hugging Face lookup")
+
+    p_search = sub.add_parser("search", help="find models by partial name, task or capability")
+    p_search.add_argument("query", nargs="*", help="e.g. qwen 8b, coding tools, or a publisher")
+    source = p_search.add_mutually_exclusive_group()
+    source.add_argument("--hub", action="store_true", help="search Hugging Face for GGUF repositories")
+    source.add_argument("--cached-only", action="store_true", help="show only retained GGUFs")
+    p_search.add_argument("--limit", type=_positive_int, default=20, help="maximum results (default 20)")
+    p_search.add_argument("--json", action="store_true", help="emit a JSON array")
+
     p_setup = sub.add_parser("setup", help="the full flow, end to end")
     common(p_setup)
     hardware_flags(p_setup)
     profile_flags(p_setup)
     p_setup.add_argument("--runtime", help="force a runtime (ollama, llamacpp, vllm, …)")
     p_setup.add_argument("--model", help="plan around a catalog model ID or name, or any Hugging Face GGUF repo as hf:owner/repo")
+    p_setup.add_argument("--revision", help="pin --model hf:owner/repo to a full Hugging Face commit SHA")
+    p_setup.add_argument("--base-revision", help="with --revision, pin the base model's architecture metadata")
     p_setup.add_argument("--variant", help="use a derivative of --model instead, e.g. abliterated, found on Hugging Face")
     p_setup.add_argument("--quant", help="force a quantization, e.g. Q4_K_M")
     p_setup.add_argument("--set", dest="overrides", action="append", metavar="KEY=VALUE",
@@ -386,6 +415,67 @@ def build_parser() -> argparse.ArgumentParser:
 # --------------------------------------------------------------------------- #
 
 
+def _interactive_terminal() -> bool:
+    return (sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+            and os.environ.get("TERM") != "dumb")
+
+
+def cmd_tui(args, console: Console) -> int:
+    if not _interactive_terminal():
+        raise LlmsetupError("the model browser needs an interactive terminal",
+                            hint="use `llmsetup search <words> --json` or `llmsetup plan --yes`")
+    from llmsetup.ui.terminal import run
+
+    return run(" ".join(args.query), args.task, _execute, offline=args.offline)
+
+
+def cmd_search(args, console: Console) -> int:
+    from llmsetup.catalog.search import search_models
+    from llmsetup.planner.browser import cached_quants
+    from llmsetup.server import _inert
+
+    query = " ".join(args.query).strip()
+    if args.hub:
+        from llmsetup.catalog.hub import search_gguf
+
+        if not query:
+            raise LlmsetupError("give Hugging Face a search term, e.g. `llmsetup search qwen --hub`")
+        rows = search_gguf(query, limit=args.limit)
+    else:
+        rows = []
+        for spec in search_models(load_catalog().models, query):
+            quants = cached_quants(spec) if args.cached_only else []
+            if args.cached_only and not quants:
+                continue
+            row: Dict[str, Any] = {
+                "id": spec.id, "name": spec.name, "publisher": spec.publisher,
+                "params_b": spec.params_b, "max_context": spec.max_context,
+                "tasks": spec.tasks, "license": spec.license,
+            }
+            if args.cached_only:
+                row["cached_quants"] = quants
+            rows.append(row)
+            if len(rows) == args.limit:
+                break
+
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        console.info("No matching models. Try fewer words" +
+                     ("." if args.hub else " or use `llmsetup search <words> --hub`."))
+    else:
+        for row in rows:
+            if args.hub:
+                line = f"hf:{row['repo']}   {row['downloads']:,} downloads"
+            else:
+                line = (f"{row['id']:<30} {row['name']}   {row['params_b']:g}B   "
+                        f"{row['max_context']:,} context   {', '.join(row['tasks'])}")
+                if args.cached_only:
+                    line += "   cached: " + ", ".join(row["cached_quants"])
+            write_console(sys.stdout, " ".join(_inert(line).splitlines()) + "\n")
+    return 0
+
+
 def cmd_detect(args, console: Console) -> int:
     hardware = _hardware(args)
     if args.json:
@@ -425,7 +515,7 @@ def _materialize_model(args, console: Console) -> None:
     repo = hub.parse_hub_ref(model) if model else None
     if not repo and not variant:
         return
-    if getattr(args, "offline", False):
+    if getattr(args, "offline_only", False):
         raise LlmsetupError("--variant and --model hf:… look the model up on Hugging Face, which --offline rules out",
                             hint="drop --offline, or add the model once with `llmsetup catalog add`")
     if repo:
@@ -473,8 +563,10 @@ def _save_hub_entry(entry) -> Path:
     if path.exists():
         try:
             existing = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except yaml.YAMLError:
-            existing = {}
+        except yaml.YAMLError as exc:
+            raise LlmsetupError(f"cannot update malformed catalog {path}: {exc}") from None
+        if not isinstance(existing, dict) or not isinstance(existing.get("models", []), list):
+            raise LlmsetupError(f"cannot update malformed catalog {path}")
     models = [m for m in existing.get("models") or [] if isinstance(m, dict) and m.get("id") != entry["id"]]
     existing.update({"schema_version": 1, "models": [*models, entry]})
     header = ("# Models added with --model hf:owner/repo or --variant. llmsetup's own file;\n"
@@ -556,12 +648,40 @@ def cmd_setup(args, console: Console) -> int:
 
     # Checked before anything slow, so a mistyped setting fails in a second, not after detection.
     overrides = parse_overrides(getattr(args, "overrides", None))
-    _materialize_model(args, console)
+    reviewed = getattr(args, "reviewed", None)
+    revision = getattr(args, "revision", None)
+    base_revision = getattr(args, "base_revision", None)
+    if base_revision is not None:
+        from llmsetup.download import validate_revision
+
+        if revision is None:
+            raise LlmsetupError("--base-revision also needs --revision")
+        base_revision = validate_revision(base_revision)
+    if revision is not None:
+        from llmsetup.catalog.hub import parse_hub_ref, preview_repo
+
+        repo = parse_hub_ref(args.model or "")
+        if not repo or args.variant or args.offline_only:
+            raise LlmsetupError("--revision needs --model hf:owner/repo without --variant or --offline")
+        # An exported command reconstructs the pinned snapshot. In the browser
+        # we already have it. Don't re-layer user overrides onto either one.
+        if reviewed is None:
+            catalog, spec = preview_repo(repo, load_catalog(extra_paths=args.catalog),
+                                         revision=revision, base_revision=base_revision)
+        else:
+            catalog, spec = reviewed.overlay, reviewed.model
+        args.model = spec.id
+        _save_hub_entry({**asdict(spec), **catalog.extras.get(spec.id, {})})
+    else:
+        _materialize_model(args, console)
     hardware = _hardware(args)
     _show_detection(hardware, console)
     profile = _profile(args, console)
-    _auto_update(console, profile)
-    catalog = load_catalog(extra_paths=getattr(args, "catalog", None))
+    if revision is None:
+        _auto_update(console, profile)
+        catalog = load_catalog(extra_paths=getattr(args, "catalog", None))
+        if reviewed is not None and catalog.get(args.model) != reviewed.model:
+            raise LlmsetupError("the catalog changed after review", hint="rescan and review this model again")
 
     if profile.requested_model and args.quant:
         from llmsetup.planner.model_fit import resolve_requested_model
@@ -600,7 +720,7 @@ def cmd_setup(args, console: Console) -> int:
     else:
         render_terminal(result, console)
 
-    _save_last(result)
+    _save_last(result, dry_run=args.dry_run)
     if args.report:
         write_text(args.report, render_markdown(result))
         console.ok(f"report written to {args.report}")
@@ -1304,7 +1424,7 @@ def cmd_chat(args, console: Console) -> int:
                temperature=args.temperature, show_thinking=args.thinking, as_json=args.json)
 
 
-def _save_last(result) -> None:
+def _save_last(result, *, dry_run: bool = False) -> None:
     """Record the run so `llmsetup doctor` can re-test it and `llmsetup report` can
     reprint it.
 
@@ -1312,7 +1432,7 @@ def _save_last(result) -> None:
     people most want a report of is the one they did not think to ask for one
     from.
     """
-    from llmsetup.util.fs import write_json, write_text
+    from llmsetup.util.fs import read_json, write_json, write_text
 
     try:
         directory = ensure_dir(app_dir())
@@ -1322,7 +1442,11 @@ def _save_last(result) -> None:
         launch = launch_record(result)
         if launch is not None:
             record["launch"] = launch
-        write_json(directory / "last-setup.json", record)
+        path = directory / "last-setup.json"
+        previous = read_json(path) if dry_run else None
+        # Exploring a second model must not break start/chat for the verified one.
+        if not (isinstance(previous, dict) and previous.get("succeeded") and previous.get("launch")):
+            write_json(path, record)
         write_text(directory / "last-report.md", render_markdown(result))
     except OSError:
         pass

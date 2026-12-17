@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional
 
 from llmsetup.catalog.catalog import Catalog
+from llmsetup.catalog.search import search_models
 from llmsetup.planner.plan import build_adaptive_plan
 from llmsetup.runtimes.registry import scan_runtimes
 from llmsetup.types import GIB, Candidate, HardwareProfile, ModelSpec, Plan, UseCaseProfile
@@ -39,8 +40,11 @@ def resolve_requested_model(name: str, catalog: Catalog) -> ModelSpec:
         choices = ", ".join(model.id for model in matches or exact_ids)
         raise CatalogError(f"model name {name!r} matches more than one catalog entry",
                            hint=f"Use one of these model IDs: {choices}.")
-    raise CatalogError(f"unknown model {name!r}",
-                       hint="Run `llmsetup catalog list` and use an exact model ID or name.")
+    suggestions = search_models(catalog.models, name)[:5]
+    hint = "Run `llmsetup search` to find a model by name, family, task, or capability."
+    if suggestions:
+        hint += " Matches: " + ", ".join(model.id for model in suggestions) + "."
+    raise CatalogError(f"unknown model {name!r}", hint=hint)
 
 
 def assess_requested_model(

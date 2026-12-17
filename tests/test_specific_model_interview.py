@@ -99,6 +99,27 @@ def test_unknown_model_can_be_corrected_in_interactive_review(choices):
     assert "missing" in transcript
 
 
+def test_unknown_model_can_be_selected_from_numbered_matches(choices):
+    profile, transcript, _ = review(UseCaseProfile(requested_model="small"), choices,
+                                   ["1", "keep"])
+    assert profile.requested_model == "small-chat"
+    assert "Matching models:" in transcript
+    assert "small-chat" in transcript
+
+
+def test_unknown_model_can_be_cleared_to_automatic_selection(choices):
+    profile, transcript, _ = review(UseCaseProfile(requested_model="missing"), choices, [""])
+    assert profile.requested_model is None
+    assert "automatic selection" in transcript
+
+
+def test_unknown_noninteractive_model_hint_includes_search_command(choices):
+    with pytest.raises(LlmsetupError) as exc:
+        review(UseCaseProfile(requested_model="small"), choices, interactive=False)
+    assert "llmsetup search" in str(exc.value)
+    assert "small-chat" in str(exc.value)
+
+
 def test_noninteractive_review_keeps_explicit_model_and_does_not_read_input(choices):
     profile, transcript, seen = review(UseCaseProfile(requested_model="large-chat"),
                                        choices, interactive=False)

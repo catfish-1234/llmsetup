@@ -6,7 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Run `llmsetup` in a terminal to search and compare model fits, change setup preferences,
+  review downloads and access server, chat and app actions. `llmsetup tui` also accepts an
+  initial query and task. The web UI remains `llmsetup ui`.
+- `llmsetup search` finds partial names, sizes, tasks and capabilities. Search retained GGUFs
+  with `--cached-only` or Hugging Face explicitly with `--hub`. The line interview can also
+  offer numbered matches instead of requiring an exact tag.
+
 ### Fixed
+
+- Exploring another model with `setup --dry-run` keeps the last verified launch available.
 
 - Downloaded GGUFs are checked against the pinned Hub revision's LFS SHA-256 when provided,
   including resumed transfers.

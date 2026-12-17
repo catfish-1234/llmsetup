@@ -25,8 +25,11 @@ the speed to expect, and which of your tasks it serves well or badly. When the
 fit is poor, it says so plainly and names the closest alternatives that would
 fit better.
 
-Use a catalog ID or an unambiguous model name. `llmsetup catalog list` shows
-the available IDs. Both `setup --model <id>` and `plan --model <id>` use the
+For a live search, run `llmsetup` in a terminal and type part of a model name.
+The line interview also offers numbered matches when you give a partial name.
+For scripts, `llmsetup search qwen 8b --json` lists IDs without choosing one.
+Use a catalog ID or an unambiguous name. Both `setup --model <id>` and
+`plan --model <id>` use the
 same assessment. Answers files and saved profiles record the choice as
 `requested_model: <id>`. Interactive runs offer a choice after the assessment;
 `--yes`, `--json`, and answers-file runs keep the specified model without
